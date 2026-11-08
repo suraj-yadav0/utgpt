@@ -24,6 +24,9 @@ import ctypes.util
 import json
 import shutil
 import re
+import ast
+import operator as op
+import datetime
 from contextlib import contextmanager
 from html.parser import HTMLParser
 
@@ -109,6 +112,147 @@ WEB_SEARCH_CACHE = {}
 WEB_SEARCH_CACHE_TTL = 1800.0
 WEB_SEARCH_TIMEOUT = 3.5
 WEB_SEARCH_CACHE_LOCK = threading.Lock()
+
+
+def clean_search_query(query):
+    """
+    Distills conversational user queries into clean, keyword-focused search strings.
+    """
+    if not query:
+        return ""
+    q = query.strip()
+    patterns = [
+        r"^(please\s+)?(can|could|would)\s+you\s+(please\s+)?(tell\s+me(\s+about)?|check(\s+for)?|search(\s+the\s+web)?(\s+for)?|find(\s+out)?|look\s+up)\s+",
+        r"^(please\s+)?(tell\s+me(\s+about)?|search(\s+for|\s+the\s+web\s+for)?|look\s+up|find)\s+",
+        r"^(hey\s+|hi\s+|hello\s+)?(can\s+you\s+)?(what\s+is|what\s+are|who\s+is|where\s+is)\s+",
+    ]
+    for p in patterns:
+        q = re.sub(p, "", q, flags=re.IGNORECASE).strip()
+    q = re.sub(r"[?!.]+$", "", q).strip()
+    return q if len(q) >= 2 else query.strip()
+
+
+MATH_OPS = {
+    ast.Add: op.add,
+    ast.Sub: op.sub,
+    ast.Mult: op.mul,
+    ast.Div: op.truediv,
+    ast.FloorDiv: op.floordiv,
+    ast.Mod: op.mod,
+    ast.Pow: op.pow,
+    ast.USub: op.neg,
+    ast.UAdd: op.pos,
+}
+
+
+def _eval_math_ast(node):
+    if isinstance(node, ast.Expression):
+        return _eval_math_ast(node.body)
+    elif isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    elif isinstance(node, ast.BinOp):
+        if type(node.op) not in MATH_OPS:
+            raise ValueError("Unsupported operation")
+        left = _eval_math_ast(node.left)
+        right = _eval_math_ast(node.right)
+        if isinstance(node.op, ast.Pow) and (abs(right) > 100 or abs(left) > 10000):
+            raise ValueError("Exponent too large")
+        if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and right == 0:
+            raise ZeroDivisionError("Division by zero")
+        return MATH_OPS[type(node.op)](left, right)
+    elif isinstance(node, ast.UnaryOp):
+        if type(node.op) not in MATH_OPS:
+            raise ValueError("Unsupported operation")
+        return MATH_OPS[type(node.op)](_eval_math_ast(node.operand))
+    raise ValueError("Unsupported AST node")
+
+
+def evaluate_math_expression(query):
+    """
+    Safely calculates simple mathematical expressions locally without invoking LLM or network.
+    Returns structured card dict or None.
+    """
+    if not query:
+        return None
+    q = query.strip()
+    q_stripped = re.sub(
+        r'^(please\s+)?(can\s+you\s+)?(calculate|solve|evaluate|compute|what\s+is)\s+',
+        '', q, flags=re.IGNORECASE
+    ).strip()
+    q_stripped = re.sub(r'[\?!=]+$', '', q_stripped).strip()
+
+    expr = q_stripped.replace('^', '**').replace('×', '*').replace('÷', '/')
+    expr = re.sub(r'(\d)\s*[xX]\s*(\d)', r'\1 * \2', expr)
+
+    if not re.search(r'\d', expr) or not re.search(r'[\+\-\*\/\%]', expr):
+        return None
+    if not re.fullmatch(r'[\d\.\+\-\*\/\%\(\)\s]+', expr):
+        return None
+
+    try:
+        tree = ast.parse(expr, mode='eval')
+        val = _eval_math_ast(tree)
+        if isinstance(val, float) and val.is_integer():
+            val = int(val)
+        elif isinstance(val, float):
+            val = round(val, 6)
+        return {
+            "title": "Calculator Result",
+            "snippet": "{0} = {1}".format(q_stripped, val),
+            "url": "local://calculator"
+        }
+    except Exception:
+        return None
+
+
+def evaluate_datetime_query(query):
+    """
+    Answers system time, date, day of week, and year queries deterministically offline.
+    """
+    if not query:
+        return None
+    q = query.strip().lower()
+    q_clean = re.sub(r'[\?!.,]+$', '', q).strip()
+
+    time_match = re.search(
+        r'\b(current\s+time|what\s+time\s+is\s+it|what\s+is\s+the\s+time|time\s+right\s+now)\b',
+        q_clean
+    )
+    date_match = re.search(
+        r'\b(current\s+date|what\s+is\s+the\s+date|what\s+is\s+today\'?s?\s+date|today\'?s?\s+date|date\s+today|what\s+day\s+is\s+(it|today)|day\s+of\s+the\s+week)\b',
+        q_clean
+    )
+    year_match = re.search(
+        r'\b(current\s+year|what\s+year\s+is\s+(it|this))\b',
+        q_clean
+    )
+
+    if not (time_match or date_match or year_match):
+        return None
+
+    now = datetime.datetime.now()
+    if time_match and not date_match:
+        return {
+            "title": "Current Local Time",
+            "snippet": "The current local time is {0} ({1}).".format(
+                now.strftime("%I:%M %p").lstrip("0"), now.strftime("%H:%M:%S")
+            ),
+            "url": "local://time"
+        }
+    elif year_match and not date_match and not time_match:
+        return {
+            "title": "Current Year",
+            "snippet": "The current year is {0}.".format(now.year),
+            "url": "local://date"
+        }
+    else:
+        return {
+            "title": "Current Local Date and Time",
+            "snippet": "Today is {0}. The current local time is {1}.".format(
+                now.strftime("%A, %B %d, %Y"), now.strftime("%I:%M %p").lstrip("0")
+            ),
+            "url": "local://datetime"
+        }
 
 
 def extract_weather_location(query):
@@ -214,14 +358,218 @@ def fetch_weather(location, timeout=WEB_SEARCH_TIMEOUT):
         return None
 
 
-def search_web(query, num_results=3):
+def extract_knowledge_topic(query):
     """
-    Performs a privacy-focused DuckDuckGo Lite search using standard Python libraries,
-    returning structured web titles, snippets, and URLs.
-    Includes real-time weather integration when weather is queried.
+    Extracts conceptual or entity knowledge search subjects from a query if present.
+    """
+    if not query:
+        return None
+    q = query.strip()
+    q_clean = re.sub(r'[\?!.,]+$', '', q).strip()
 
-    Results are cached in memory (30 min TTL) so repeat questions answer instantly
-    instead of paying DNS + TLS + DuckDuckGo latency on every request.
+    if q_clean.lower().startswith('wiki:'):
+        return q_clean[5:].strip()
+
+    patterns = [
+        r'^(?:who|what|where)\s+(?:is|was|were|are)\s+(?:the\s+)?([a-zA-Z0-9\s\.\,\-\'\"]+?)$',
+        r'^(?:tell\s+me\s+about|explain|describe|define|meaning\s+of)\s+([a-zA-Z0-9\s\.\,\-\'\"]+?)$',
+        r'^(?:the\s+)?(?:ceo|president|founder|capital|author|director|creator|inventor|speed|distance|definition)\s+of\s+([a-zA-Z0-9\s\.\,\-\'\"]+?)$',
+        r'^(?:capital\s+of|history\s+of|biography\s+of)\s+([a-zA-Z0-9\s\.\,\-\'\"]+?)$',
+    ]
+    for p in patterns:
+        m = re.search(p, q_clean, re.IGNORECASE)
+        if m:
+            if extract_weather_location(q_clean) or evaluate_datetime_query(q_clean) or evaluate_math_expression(q_clean):
+                return None
+            return q_clean
+    return None
+
+
+def fetch_wikipedia(topic, timeout=WEB_SEARCH_TIMEOUT):
+    """
+    Queries Wikipedia API for factual entity summaries.
+    """
+    if not topic or not topic.strip():
+        return None
+    topic_clean = topic.strip()
+    encoded = urllib.parse.quote(topic_clean)
+    url = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={0}&utf8=&format=json&srlimit=1".format(encoded)
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "UTGPT/1.0 (https://github.com/surajyadav/utgpt)"}
+    )
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            items = data.get("query", {}).get("search", [])
+            if not items:
+                return None
+            title = items[0].get("title", "")
+            raw_snippet = items[0].get("snippet", "")
+            snippet = re.sub(r'<[^>]+>', '', raw_snippet)
+            snippet = snippet.replace('&quot;', '"').replace('&#039;', "'").replace('&amp;', '&')
+            snippet = " ".join(snippet.split())
+
+            try:
+                s_url = "https://en.wikipedia.org/api/rest_v1/page/summary/{0}".format(urllib.parse.quote(title))
+                s_req = urllib.request.Request(s_url, headers={"User-Agent": "UTGPT/1.0"})
+                with _urlopen(s_req, timeout=timeout) as s_resp:
+                    s_data = json.loads(s_resp.read().decode("utf-8", errors="ignore"))
+                    extract = s_data.get("extract", "")
+                    if extract:
+                        snippet = extract
+            except Exception:
+                pass
+
+            return {
+                "title": "Wikipedia: {0}".format(title),
+                "snippet": snippet,
+                "url": "https://en.wikipedia.org/wiki/{0}".format(urllib.parse.quote(title.replace(" ", "_")))
+            }
+    except Exception as e:
+        log_error("Wikipedia lookup failed for '{0}': {1}".format(topic, e))
+        return None
+
+
+class GroundingProvider:
+    name = "base"
+
+    def can_handle(self, query):
+        return True
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        return []
+
+
+class LocalCalculatorProvider(GroundingProvider):
+    name = "calculator"
+
+    def can_handle(self, query):
+        return evaluate_math_expression(query) is not None
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        res = evaluate_math_expression(query)
+        return [res] if res else []
+
+
+class LocalTimeDateProvider(GroundingProvider):
+    name = "datetime"
+
+    def can_handle(self, query):
+        return evaluate_datetime_query(query) is not None
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        res = evaluate_datetime_query(query)
+        return [res] if res else []
+
+
+class WeatherProvider(GroundingProvider):
+    name = "weather"
+
+    def can_handle(self, query):
+        return extract_weather_location(query) is not None
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        loc = extract_weather_location(query)
+        if loc:
+            card = fetch_weather(loc, timeout=timeout)
+            if card:
+                return [card]
+        return []
+
+
+class WikipediaKnowledgeProvider(GroundingProvider):
+    name = "wikipedia"
+
+    def can_handle(self, query):
+        return extract_knowledge_topic(query) is not None
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        topic = extract_knowledge_topic(query)
+        if topic:
+            card = fetch_wikipedia(topic, timeout=timeout)
+            if card:
+                return [card]
+        return []
+
+
+class DuckDuckGoLiteProvider(GroundingProvider):
+    name = "ddg_lite"
+
+    def can_handle(self, query):
+        return True
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        }
+        url = "https://lite.duckduckgo.com/lite/"
+        data = urllib.parse.urlencode({"q": query}).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with _urlopen(req, timeout=timeout) as response:
+                html = response.read().decode("utf-8", errors="ignore")
+                parser = DDGLiteParser()
+                parser.feed(html)
+                return parser.results
+        except Exception as e:
+            log_error("Web search failed for query '{0}': {1}".format(query, e))
+            return []
+
+
+class RetrievalPipeline:
+    def __init__(self, providers=None):
+        if providers is None:
+            self.providers = [
+                LocalCalculatorProvider(),
+                LocalTimeDateProvider(),
+                WeatherProvider(),
+                WikipediaKnowledgeProvider(),
+                DuckDuckGoLiteProvider(),
+            ]
+        else:
+            self.providers = list(providers)
+
+    def register_provider(self, provider, index=None):
+        if index is None:
+            self.providers.append(provider)
+        else:
+            self.providers.insert(index, provider)
+
+    def resolve(self, query, num_results=3, timeout=WEB_SEARCH_TIMEOUT):
+        clean_q = clean_search_query(query)
+        if not clean_q:
+            return []
+
+        results = []
+        for provider in self.providers:
+            if not provider.can_handle(clean_q):
+                continue
+            try:
+                items = provider.resolve(clean_q, timeout=timeout)
+                if items:
+                    for item in items:
+                        if not any(r.get("url") == item.get("url") for r in results):
+                            results.append(item)
+                        if len(results) >= num_results:
+                            return results[:num_results]
+            except Exception as e:
+                log_error("Provider '{0}' failed for query '{1}': {2}".format(provider.name, clean_q, e))
+
+        return results[:num_results]
+
+
+DEFAULT_RETRIEVAL_PIPELINE = RetrievalPipeline()
+
+
+def search_web(query, num_results=3, pipeline=None):
+    """
+    Queries the multi-tiered retrieval pipeline, returning structured grounding cards.
+    Tier 0: Local deterministic tools (math, datetime)
+    Tier 1: Knowledge and domain APIs (weather, Wikipedia)
+    Tier 2: Privacy-focused DuckDuckGo Lite search snippets
+
+    Results are cached in memory (30 min TTL) so repeat questions answer instantly.
     """
     cache_key = (query or "").strip().lower()
     now = time.time()
@@ -230,28 +578,8 @@ def search_web(query, num_results=3):
         if cached and now - cached[0] < WEB_SEARCH_CACHE_TTL:
             return [dict(item) for item in cached[1][:num_results]]
 
-    results = []
-    weather_loc = extract_weather_location(query)
-    if weather_loc:
-        weather_card = fetch_weather(weather_loc, timeout=WEB_SEARCH_TIMEOUT)
-        if weather_card:
-            results.append(weather_card)
-
-    remaining = max(1, num_results - len(results))
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
-    url = "https://lite.duckduckgo.com/lite/"
-    data = urllib.parse.urlencode({"q": query}).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers)
-    try:
-        with _urlopen(req, timeout=WEB_SEARCH_TIMEOUT) as response:
-            html = response.read().decode("utf-8", errors="ignore")
-            parser = DDGLiteParser()
-            parser.feed(html)
-            results.extend(parser.results[:remaining])
-    except Exception as e:
-        log_error("Web search failed for query '{0}': {1}".format(query, e))
+    active_pipeline = pipeline or DEFAULT_RETRIEVAL_PIPELINE
+    results = active_pipeline.resolve(query, num_results=num_results, timeout=WEB_SEARCH_TIMEOUT)
 
     if results:
         with WEB_SEARCH_CACHE_LOCK:
@@ -577,21 +905,6 @@ def _emit_token(callback_ref, text):
         })
 
 
-def clean_search_query(query):
-    if not query:
-        return ""
-    q = query.strip()
-    patterns = [
-        r"^(please\s+)?(can|could|would)\s+you\s+(please\s+)?(tell\s+me(\s+about)?|check(\s+for)?|search(\s+the\s+web)?(\s+for)?|find(\s+out)?|look\s+up)\s+",
-        r"^(please\s+)?(tell\s+me(\s+about)?|search(\s+for|\s+the\s+web\s+for)?|look\s+up|find)\s+",
-        r"^(hey\s+|hi\s+|hello\s+)?(can\s+you\s+)?(what\s+is|what\s+are|who\s+is|where\s+is)\s+",
-    ]
-    for p in patterns:
-        q = re.sub(p, "", q, flags=re.IGNORECASE).strip()
-    q = re.sub(r"[?!.]+$", "", q).strip()
-    return q if len(q) >= 2 else query.strip()
-
-
 def should_search_web(query):
     if not query:
         return False
@@ -615,6 +928,14 @@ def should_search_web(query):
 
     # Dynamic roles, scores, or event outcomes
     if re.search(r"\b(who\s+won|score\s+of|game\s+score|standings|who\s+is\s+the\s+(current|new)?\s*(ceo|president|prime\s+minister))\b", q):
+        return True
+
+    # Mathematical calculations
+    if evaluate_math_expression(query) is not None:
+        return True
+
+    # Current date and time inquiries
+    if evaluate_datetime_query(query) is not None:
         return True
 
     return False
