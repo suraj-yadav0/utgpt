@@ -614,6 +614,15 @@ Page {
         
         onLoaded: {
             if (item) {
+                if (item.hasOwnProperty("title")) {
+                    item.title = i18n.tr("Select GGUF Model File")
+                }
+                if (item.hasOwnProperty("nameFilters")) {
+                    item.nameFilters = [
+                        "GGUF files (*.gguf)",
+                        "All files (*)"
+                    ]
+                }
                 item.fileSelected.connect(function(fileUrl) {
                     downloadPage.importModel(fileUrl)
                 })

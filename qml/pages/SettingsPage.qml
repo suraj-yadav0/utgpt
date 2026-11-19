@@ -25,6 +25,7 @@ Page {
         title: settingsPage.currentSection === "" ? i18n.tr("Settings") :
                settingsPage.currentSection === "model" ? i18n.tr("Active Model") :
                settingsPage.currentSection === "engine" ? i18n.tr("Inference Engine") :
+               settingsPage.currentSection === "vision" ? i18n.tr("Visual Perception") :
                settingsPage.currentSection === "generation" ? i18n.tr("Generation Settings") :
                settingsPage.currentSection === "performance" ? i18n.tr("Performance Settings") :
                settingsPage.currentSection === "theme" ? i18n.tr("Theme") :
@@ -61,6 +62,11 @@ Page {
     property string selectedModel: ""
     property string engineStatus: "checking"
     property string engineError: ""
+    property bool mirageVisionEnabled: true
+    property string mirageStatus: "checking"
+    property string mirageError: ""
+    property int mirageProgress: 0
+    property real mirageSizeMb: 0.0
     
     onSelectedModelChanged: {
         var info = getModelInfo(selectedModel)
@@ -103,6 +109,18 @@ Page {
         })
     }
 
+    function refreshMirageStatus() {
+        if (!backendReady) return;
+        python.call("backend.get_mirage_status", [], function(result) {
+            if (result) {
+                mirageStatus = result.status || "not_downloaded"
+                mirageError = result.error || ""
+                mirageProgress = result.progress || 0
+                mirageSizeMb = result.size_mb || 0.0
+            }
+        })
+    }
+
     Connections {
         target: python
 
@@ -115,6 +133,11 @@ Page {
             if (data.event === "inference_engine_status") {
                 settingsPage.engineStatus = data.payload.status || ""
                 settingsPage.engineError = data.payload.error || ""
+            } else if (data.event === "mirage_status") {
+                settingsPage.mirageStatus = data.payload.status || "not_downloaded"
+                settingsPage.mirageError = data.payload.error || ""
+                settingsPage.mirageProgress = data.payload.progress || 0
+                settingsPage.mirageSizeMb = data.payload.size_mb || 0.0
             }
         }
     }
@@ -148,6 +171,7 @@ Page {
             refreshModels()
             refreshStorage()
             refreshEngineStatus()
+            refreshMirageStatus()
         }
     }
 
@@ -157,6 +181,7 @@ Page {
                 refreshModels()
                 refreshStorage()
                 refreshEngineStatus()
+                refreshMirageStatus()
             }
         } else {
             currentSection = ""
@@ -199,6 +224,7 @@ Page {
                 model: ListModel {
                     ListElement { title: "Active Model"; icon: "message"; section: "model" }
                     ListElement { title: "Inference Engine"; icon: "info"; section: "engine" }
+                    ListElement { title: "Visual Perception"; icon: "stock_image"; section: "vision" }
                     ListElement { title: "Generation Settings"; icon: "settings"; section: "generation" }
                     ListElement { title: "Performance Settings"; icon: "reload"; section: "performance" }
                     ListElement { title: "Theme"; icon: "preferences-desktop-display-symbolic"; section: "theme" }
@@ -509,6 +535,151 @@ Page {
                         wrapMode: Text.Wrap
                         width: parent.width
                         visible: engineStatus !== "ready"
+                    }
+                }
+            }
+
+            // Card: Visual Perception Settings
+            Rectangle {
+                width: parent.width
+                height: visionStatusColumn.implicitHeight + units.gu(3)
+                visible: settingsPage.currentSection === "vision"
+                color: root.cardColor
+                border.color: root.cardBorderColor
+                border.width: 1
+                radius: units.gu(1.5)
+
+                Column {
+                    id: visionStatusColumn
+                    anchors.fill: parent
+                    anchors.margins: units.gu(1.5)
+                    spacing: units.gu(1.5)
+
+                    Label {
+                        text: i18n.tr("Visual Perception (Mirage)")
+                        font.bold: true
+                        color: root.primaryTextColor
+                    }
+
+                    // Enable/Disable Toggle
+                    RowLayout {
+                        width: parent.width
+                        spacing: units.gu(1)
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: units.gu(0.3)
+
+                            Label {
+                                text: i18n.tr("Enable Visual Perception")
+                                font.bold: true
+                                color: root.bodyTextColor
+                            }
+
+                            Label {
+                                text: i18n.tr("Allow attaching images and grounding responses in visual analysis.")
+                                color: root.tertiaryTextColor
+                                fontSize: "x-small"
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
+                            }
+                        }
+
+                        Switch {
+                            checked: settingsPage.mirageVisionEnabled
+                            onCheckedChanged: {
+                                settingsPage.mirageVisionEnabled = checked
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: parent.width
+                        height: 1
+                        color: root.cardBorderColor
+                    }
+
+                    Label {
+                        text: i18n.tr("Mirage Vision Model (~22 MB)")
+                        font.bold: true
+                        color: root.bodyTextColor
+                        fontSize: "small"
+                    }
+
+                    RowLayout {
+                        width: parent.width
+                        spacing: units.gu(1)
+
+                        Rectangle {
+                            width: units.gu(1.2)
+                            height: units.gu(1.2)
+                            radius: height / 2
+                            color: mirageStatus === "ready" ? "#22C55E" : (mirageStatus === "downloading" ? "#3B82F6" : "#EF4444")
+                            Layout.alignment: Qt.AlignVCenter
+                        }
+
+                        Label {
+                            text: {
+                                if (mirageStatus === "ready") {
+                                    return i18n.tr("Ready (%1 MB)").arg(mirageSizeMb > 0 ? mirageSizeMb : "22");
+                                }
+                                if (mirageStatus === "downloading") {
+                                    return mirageProgress > 0 ? i18n.tr("Downloading (%1%)...").arg(mirageProgress) : i18n.tr("Downloading...");
+                                }
+                                if (mirageStatus === "error") return i18n.tr("Error");
+                                return i18n.tr("Not Downloaded (~22 MB)");
+                            }
+                            font.bold: true
+                            color: root.bodyTextColor
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignVCenter
+                        }
+
+                        Button {
+                            text: mirageStatus === "error" ? i18n.tr("Retry") : i18n.tr("Download")
+                            visible: mirageStatus !== "ready" && mirageStatus !== "downloading"
+                            color: root.themeColor
+                            onClicked: {
+                                python.call("backend.start_mirage_download", [], function(success) {
+                                    refreshMirageStatus()
+                                })
+                            }
+                        }
+
+                        Button {
+                            text: i18n.tr("Delete")
+                            visible: mirageStatus === "ready"
+                            color: "#EF4444"
+                            onClicked: {
+                                python.call("backend.delete_mirage_model", [], function(success) {
+                                    refreshMirageStatus()
+                                })
+                            }
+                        }
+
+                        ActivityIndicator {
+                            running: mirageStatus === "downloading"
+                            visible: mirageStatus === "downloading"
+                            width: units.gu(2)
+                            height: units.gu(2)
+                        }
+                    }
+
+                    Label {
+                        visible: mirageStatus === "error" && mirageError.length > 0
+                        text: mirageError
+                        color: "#EF4444"
+                        fontSize: "small"
+                        wrapMode: Text.Wrap
+                        width: parent.width
+                    }
+
+                    Label {
+                        text: i18n.tr("Cactus Mirage is an ultra-compact ~22 MB vision model. When downloaded and enabled, your local models can perceive attached images, read text via OCR, and identify objects in photos.")
+                        color: root.tertiaryTextColor
+                        fontSize: "x-small"
+                        wrapMode: Text.Wrap
+                        width: parent.width
                     }
                 }
             }

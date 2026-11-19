@@ -64,6 +64,7 @@ MainView {
         property string themeMode: "system"
         property bool webSearchEnabled: true
         property string webSearchMode: "auto"
+        property bool mirageVisionEnabled: true
         property string lastSeenVersion: ""
     }
 
@@ -83,6 +84,7 @@ MainView {
     property alias themeMode: appSettings.themeMode
     property alias webSearchEnabled: appSettings.webSearchEnabled
     property alias webSearchMode: appSettings.webSearchMode
+    property alias mirageVisionEnabled: appSettings.mirageVisionEnabled
     property string systemThemeName: ""
     property bool sidebarOpen: false
     property var modelCatalog: []
@@ -383,8 +385,10 @@ MainView {
                 kvCache: root.kvCache
                 webSearchEnabled: root.webSearchEnabled
                 webSearchMode: root.webSearchMode
+                mirageVisionEnabled: root.mirageVisionEnabled
                 onWebSearchEnabledChanged: root.webSearchEnabled = webSearchEnabled
                 onWebSearchModeChanged: root.webSearchMode = webSearchMode
+                onMirageVisionEnabledChanged: root.mirageVisionEnabled = mirageVisionEnabled
                 onToggleSidebar: root.sidebarOpen = !root.sidebarOpen
             }
 
@@ -413,6 +417,7 @@ MainView {
                 themeMode: root.themeMode
                 webSearchEnabled: root.webSearchEnabled
                 webSearchMode: root.webSearchMode
+                mirageVisionEnabled: root.mirageVisionEnabled
                 onSelectedModelChanged: root.selectedModel = selectedModel
                 onTemperatureChanged: root.temperature = temperature
                 onMaxTokensChanged: root.maxTokens = maxTokens
@@ -423,6 +428,7 @@ MainView {
                 onThemeModeChanged: root.themeMode = themeMode
                 onWebSearchEnabledChanged: root.webSearchEnabled = webSearchEnabled
                 onWebSearchModeChanged: root.webSearchMode = webSearchMode
+                onMirageVisionEnabledChanged: root.mirageVisionEnabled = mirageVisionEnabled
                 onClearChat: chatPage.clearHistory()
                 onToggleSidebar: root.sidebarOpen = !root.sidebarOpen
                 onShowReleaseNotes: root.showReleaseNotes()
