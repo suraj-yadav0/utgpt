@@ -1699,6 +1699,10 @@ def normalize_image_path(image_path):
         clean = urllib.parse.unquote(clean[7:])
         if clean.startswith("localhost/"):
             clean = clean[9:]
+    elif clean.startswith("file:/"):
+        clean = urllib.parse.unquote(clean[5:])
+    elif clean.startswith("file:"):
+        clean = urllib.parse.unquote(clean[5:])
     elif "%" in clean:
         clean = urllib.parse.unquote(clean)
     if not clean.startswith("/") and os.path.exists("/" + clean):
@@ -1850,10 +1854,10 @@ def get_prompt_and_boundary(model_filename, current_query, recent_history, conte
         vision_instruction = (
             "You have on-device visual perception enabled via Cactus Mirage. "
             "When an image is attached, a [Visual Observation] block provides accurate ground-truth visual data "
-            "(scene description, detected objects with spatial positions, OCR text, and visual analysis). "
+            "(Primary Subject, scene description, detected objects with spatial positions, OCR text, and visual analysis). "
             "Use this visual observation as direct ground truth to answer questions about the image naturally, "
-            "accurately, and in detail. Speak as if you perceive the image directly, and never claim or refuse "
-            "that you cannot see images."
+            "accurately, and in detail. Focus on the Primary Subject and Detected Objects. "
+            "Never hallucinate unseen objects, and never claim or refuse that you cannot see images."
         )
         system_content = f"{base_system}\n\n{vision_instruction}"
     else:

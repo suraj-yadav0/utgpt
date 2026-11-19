@@ -501,7 +501,18 @@ def format_visual_observation(perception_data):
 
     lines = ["[Visual Observation]"]
 
-    # 1. Scene description
+    # 1. Primary Subject from reasoning
+    reasoning_raw = perception_data.get("reasoning", "")
+    primary_subject = ""
+    if reasoning_raw and isinstance(reasoning_raw, str):
+        r_parts = [p.strip() for p in reasoning_raw.split("|") if p.strip() and not p.strip().startswith("lang:")]
+        if r_parts:
+            primary_subject = r_parts[0]
+
+    if primary_subject:
+        lines.append(f"Primary Subject: {primary_subject}")
+
+    # 2. Scene description
     scene_val = (
         perception_data.get("scene")
         or perception_data.get("scene_description")
