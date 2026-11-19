@@ -30,6 +30,51 @@ import datetime
 from contextlib import contextmanager
 from html.parser import HTMLParser
 
+try:
+    from . import mirage_vision
+except (ImportError, ValueError):
+    try:
+        import mirage_vision
+    except ImportError:
+        mirage_vision = None
+
+
+def get_image_perception(image_path, vision_enabled=True):
+    if mirage_vision and vision_enabled:
+        return mirage_vision.get_image_perception(image_path, vision_enabled=vision_enabled)
+    return ""
+
+
+def format_visual_observation(perception_data):
+    if mirage_vision:
+        return mirage_vision.format_visual_observation(perception_data)
+    return ""
+
+
+def get_mirage_status():
+    if mirage_vision:
+        return mirage_vision.get_mirage_status()
+    return {
+        "status": "not_downloaded",
+        "progress": 0,
+        "error": "Mirage vision module unavailable",
+        "downloaded": False,
+        "size_mb": 0.0
+    }
+
+
+def start_mirage_download():
+    if mirage_vision:
+        return mirage_vision.start_mirage_download()
+    return False
+
+
+def delete_mirage_model():
+    if mirage_vision:
+        return mirage_vision.delete_mirage_model()
+    return False
+
+
 DEBUG_MODE = os.environ.get("UTGPT_DEBUG", "").lower() in ("1", "true", "yes")
 
 def log_debug(msg):
@@ -788,7 +833,10 @@ def _bg_fetch_catalog(ram_gb):
 
 
 def _ensure_models_dir():
-    os.makedirs(MODELS_DIR, exist_ok=True)
+    try:
+        os.makedirs(MODELS_DIR, exist_ok=True)
+    except OSError:
+        pass
     return MODELS_DIR
 
 
@@ -851,6 +899,10 @@ def _clear_model_prompt_cache(model_filename):
 def _send_event(event_name, payload):
     if pyotherside is not None:
         pyotherside.send({"event": event_name, "payload": payload})
+
+
+if mirage_vision and hasattr(mirage_vision, "set_event_callback"):
+    mirage_vision.set_event_callback(_send_event)
 
 
 def _emit_download_progress(callback_ref, name, filename, progress):
@@ -957,6 +1009,19 @@ def _emit_search_status(callback_ref, phase, query="", count=0, sources=None):
         _send_event("web_search_status", payload)
 
 
+def _emit_perception_status(callback_ref, phase, image_path=""):
+    # Transient UI status only for image analysis
+    if callback_ref and not callable(callback_ref):
+        payload = {
+            "requestId": str(callback_ref),
+            "phase": phase,
+            "status": "Analyzing image..." if phase == "started" else phase
+        }
+        if image_path:
+            payload["image_path"] = image_path
+        _send_event("visual_perception_status", payload)
+
+
 def _emit_done(callback_ref, ok=True, error_message=""):
     if callable(callback_ref):
         try:
@@ -1019,7 +1084,8 @@ def list_models():
 
 def get_free_storage():
     models_dir = _ensure_models_dir()
-    free_gb = shutil.disk_usage(models_dir).free / float(1024 ** 3)
+    target_dir = models_dir if os.path.exists(models_dir) else "."
+    free_gb = shutil.disk_usage(target_dir).free / float(1024 ** 3)
     return "{0:.1f} GB free".format(free_gb)
 
 
@@ -1480,7 +1546,8 @@ def init_db():
                         role TEXT NOT NULL,
                         text TEXT NOT NULL,
                         timestamp REAL NOT NULL,
-                        sources TEXT DEFAULT ''
+                        sources TEXT DEFAULT '',
+                        image_path TEXT DEFAULT ''
                     )
                 """)
 
@@ -1494,6 +1561,11 @@ def init_db():
                 if 'sources' not in columns:
                     try:
                         cursor.execute("ALTER TABLE messages ADD COLUMN sources TEXT DEFAULT ''")
+                    except sqlite3.OperationalError:
+                        pass
+                if 'image_path' not in columns:
+                    try:
+                        cursor.execute("ALTER TABLE messages ADD COLUMN image_path TEXT DEFAULT ''")
                     except sqlite3.OperationalError:
                         pass
 
@@ -1551,11 +1623,11 @@ def load_chat_history(session_id=None):
                 return []
             session_id = row[0]
 
-        cursor.execute("SELECT role, text, sources FROM messages WHERE session_id = ? ORDER BY id ASC", (session_id,))
+        cursor.execute("SELECT role, text, sources, image_path FROM messages WHERE session_id = ? ORDER BY id ASC", (session_id,))
         rows = cursor.fetchall()
-        return [{"role": r, "text": t, "sources": s or ""} for r, t, s in rows]
+        return [{"role": r, "text": t, "sources": s or "", "image_path": img or ""} for r, t, s, img in rows]
 
-def add_chat_message(role, text, session_id=None, sources=""):
+def add_chat_message(role, text, session_id=None, sources="", image_path=""):
     with _get_db_context() as conn:
         cursor = conn.cursor()
         if not session_id:
@@ -1569,8 +1641,8 @@ def add_chat_message(role, text, session_id=None, sources=""):
             cursor.execute("INSERT INTO sessions (title, created_at) VALUES (?, ?)", (title, time.time()))
             session_id = cursor.lastrowid
 
-        cursor.execute("INSERT INTO messages (session_id, role, text, timestamp, sources) VALUES (?, ?, ?, ?, ?)", 
-                       (session_id, role, text, time.time(), sources or ""))
+        cursor.execute("INSERT INTO messages (session_id, role, text, timestamp, sources, image_path) VALUES (?, ?, ?, ?, ?, ?)", 
+                       (session_id, role, text, time.time(), sources or "", image_path or ""))
         return session_id
 
 def clear_chat_history():
@@ -1619,12 +1691,104 @@ def get_model_metadata(model_filename):
 
     return None
 
-def get_prompt_and_boundary(model_filename, current_query, recent_history, context_msgs):
+def normalize_image_path(image_path):
+    if not image_path:
+        return ""
+    clean = str(image_path).strip()
+    if clean.startswith("file://"):
+        clean = urllib.parse.unquote(clean[7:])
+        if clean.startswith("localhost/"):
+            clean = clean[9:]
+    elif "%" in clean:
+        clean = urllib.parse.unquote(clean)
+    if not clean.startswith("/") and os.path.exists("/" + clean):
+        clean = "/" + clean
+    return clean
+
+
+def _ensure_attachments_dir():
+    candidates = [
+        os.path.expanduser("~/.local/share/utgpt.surajyadav/attachments"),
+        "/tmp/utgpt_attachments",
+        "/tmp"
+    ]
+    for d in candidates:
+        try:
+            os.makedirs(d, exist_ok=True)
+            if os.path.exists(d) and os.access(d, os.W_OK):
+                return d
+        except OSError:
+            continue
+    return "/tmp"
+
+
+def stage_image_attachment(file_path):
+    clean_path = normalize_image_path(file_path)
+    if not clean_path or not os.path.exists(clean_path):
+        log_error("stage_image_attachment: file not found: {0}".format(clean_path))
+        return ""
+
+    attachments_dir = _ensure_attachments_dir()
+    filename = os.path.basename(clean_path)
+    timestamp = int(time.time() * 1000)
+    dest_path = os.path.join(attachments_dir, f"{timestamp}_{filename}")
+    try:
+        shutil.copy2(clean_path, dest_path)
+        log_info("stage_image_attachment: staged image to {0}".format(dest_path))
+        return dest_path
+    except Exception as e:
+        log_error("stage_image_attachment copy error: {0}".format(e))
+        return clean_path
+
+
+def open_desktop_image_picker():
+    try:
+        res = subprocess.run(
+            ["zenity", "--file-selection", "--title=Select Image", "--file-filter=Image files | *.png *.jpg *.jpeg *.webp *.bmp", "--file-filter=All files | *"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception as e:
+        log_error("open_desktop_image_picker error: {0}".format(e))
+    return ""
+
+
+def get_prompt_and_boundary(model_filename, current_query, recent_history, context_msgs, image_path="", vision_enabled=True):
     """
     Formats the conversation prompt using model-specific templates,
     integrating real-time context (such as web search) in the system prompt.
     Includes context window budgeting to prevent leakage and out-of-token crashes.
     """
+    effective_query = current_query
+    clean_image = normalize_image_path(image_path)
+    vision_active = False
+
+    if vision_enabled and clean_image and os.path.exists(clean_image):
+        obs = get_image_perception(clean_image, vision_enabled=vision_enabled)
+        if obs:
+            vision_active = True
+            prompt_query = current_query.strip() if current_query else ""
+            if not prompt_query:
+                prompt_query = "Describe this image in detail based on the visual observation."
+            effective_query = f"{obs}\n\n{prompt_query}"
+
+    # Check recent history for image attachments if vision is enabled
+    processed_history = []
+    for msg in recent_history:
+        m_copy = dict(msg)
+        hist_img = normalize_image_path(m_copy.get("image_path", ""))
+        if vision_enabled and hist_img and os.path.exists(hist_img):
+            vision_active = True
+            hist_obs = get_image_perception(hist_img, vision_enabled=vision_enabled)
+            if hist_obs and "[Visual Observation]" not in m_copy.get("content", ""):
+                orig_c = m_copy.get("content", "")
+                m_copy["content"] = f"{hist_obs}\n\n{orig_c}" if orig_c else hist_obs
+        processed_history.append(m_copy)
+
     model_lower = model_filename.lower()
     metadata = get_model_metadata(model_filename)
     
@@ -1652,14 +1816,14 @@ def get_prompt_and_boundary(model_filename, current_query, recent_history, conte
 
     # Context budgeting: reserve 25% of context window for generation
     safe_token_budget = int(max_context * 0.75)
-    query_tokens = len(current_query) // 4
+    query_tokens = len(effective_query) // 4
     
     allowed_recent_history = []
     allowed_context_msgs = []
     current_tokens = query_tokens + 50  # buffer for system prompt structure
 
     # 1. Budget recent chat history first (newest to oldest)
-    for msg in reversed(recent_history):
+    for msg in reversed(processed_history):
         content = msg.get("content", "")
         msg_tok = len(content) // 4
         if current_tokens + msg_tok < safe_token_budget:
@@ -1681,85 +1845,87 @@ def get_prompt_and_boundary(model_filename, current_query, recent_history, conte
             if text_cleaned:
                 context_str += f"{text_cleaned}\n\n"
 
+    base_system = "You are a helpful assistant."
+    if vision_active:
+        vision_instruction = (
+            "You have on-device visual perception enabled via Cactus Mirage. "
+            "When an image is attached, a [Visual Observation] block provides accurate ground-truth visual data "
+            "(scene description, detected objects with spatial positions, OCR text, and visual analysis). "
+            "Use this visual observation as direct ground truth to answer questions about the image naturally, "
+            "accurately, and in detail. Speak as if you perceive the image directly, and never claim or refuse "
+            "that you cannot see images."
+        )
+        system_content = f"{base_system}\n\n{vision_instruction}"
+    else:
+        system_content = base_system
+
+    if context_str:
+        system_content += f"\n\n{context_str}"
+
     # Format using resolved template_type
     prompt = ""
     boundary = ""
     if template_type == "llama3":
-        system_content = "You are a helpful assistant."
-        if context_str:
-            system_content += f"\n\n{context_str}"
         prompt = f"<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n{system_content}<|eot_id|>"
         for msg in allowed_recent_history:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             prompt += f"<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"
-        prompt += f"<|start_header_id|>user<|end_header_id|>\n\n{current_query}<|eot_id|>"
+        prompt += f"<|start_header_id|>user<|end_header_id|>\n\n{effective_query}<|eot_id|>"
         prompt += "<|start_header_id|>assistant<|end_header_id|>\n\n"
         boundary = "<|start_header_id|>assistant<|end_header_id|>\n\n"
 
     elif template_type == "chatml":
-        system_content = "You are a helpful assistant."
-        if context_str:
-            system_content += f"\n\n{context_str}"
         prompt = f"<|im_start|>system\n{system_content}<|im_end|>\n"
         for msg in allowed_recent_history:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             prompt += f"<|im_start|>{role}\n{content}<|im_end|>\n"
-        prompt += f"<|im_start|>user\n{current_query}<|im_end|>\n"
+        prompt += f"<|im_start|>user\n{effective_query}<|im_end|>\n"
         prompt += "<|im_start|>assistant\n"
         boundary = "<|im_start|>assistant\n"
 
     elif template_type == "zephyr":
-        system_content = "You are a helpful assistant."
-        if context_str:
-            system_content += f"\n\n{context_str}"
         prompt = f"<|system|>\n{system_content}</s>\n"
         for msg in allowed_recent_history:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             prompt += f"<|{role}|>\n{content}</s>\n"
-        prompt += f"<|user|>\n{current_query}</s>\n"
+        prompt += f"<|user|>\n{effective_query}</s>\n"
         prompt += "<|assistant|>\n"
         boundary = "<|assistant|>\n"
 
     elif template_type == "gemma":
-        system_content = "You are a helpful assistant."
-        if context_str:
-            system_content += f"\n{context_str}"
         prompt = "<bos>"
         prompt += f"<start_of_turn>system\n{system_content}<end_of_turn>\n"
         for msg in allowed_recent_history:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             prompt += f"<start_of_turn>{role}\n{content}<end_of_turn>\n"
-        prompt += f"<start_of_turn>user\n{current_query}<end_of_turn>\n"
+        prompt += f"<start_of_turn>user\n{effective_query}<end_of_turn>\n"
         prompt += "<start_of_turn>assistant\n"
         boundary = "<start_of_turn>assistant\n"
 
     elif template_type == "phi3":
-        system_content = "You are a helpful assistant."
-        if context_str:
-            system_content += f"\n{context_str}"
         prompt = "<s>"
         prompt += f"<|system|>\n{system_content}<|end|>\n"
         for msg in allowed_recent_history:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             prompt += f"<|{role}|>\n{content}<|end|>\n"
-        prompt += f"<|user|>\n{current_query}<|end|>\n"
+        prompt += f"<|user|>\n{effective_query}<|end|>\n"
         prompt += "<|assistant|>\n"
         boundary = "<|assistant|>\n"
 
     else:
         prompt = ""
-        if context_str:
-            prompt += f"System: {context_str}\n"
+        if system_content:
+            prompt += f"System: {system_content}\n"
         for msg in allowed_recent_history:
             role = msg.get("role", "user").capitalize()
             content = msg.get("content", "")
             prompt += f"{role}: {content}\n"
-        prompt += f"User: {current_query}\nAssistant:"
+        prompt += f"User: {effective_query}\nAssistant:"
         boundary = "Assistant:"
 
     if "deepseek-r1" in model_lower:
@@ -1767,18 +1933,37 @@ def get_prompt_and_boundary(model_filename, current_query, recent_history, conte
 
     return prompt, boundary
 
-def run_inference(model_filename, user_message, temperature, max_tokens, *args):
-    defaults = [4, 2048, "auto", "f16", False, None, None, ""]
+def run_inference(model_filename, user_message, temperature, max_tokens, *args, **kwargs):
+    defaults = [4, 2048, "auto", "f16", False, None, None, "", "", True]
+    image_path = kwargs.get("image_path", "")
+    vision_enabled = kwargs.get("vision_enabled", True)
+
     if len(args) == 2 and (callable(args[0]) or (isinstance(args[0], str) and not str(args[0]).isdigit())):
         threads, ctx_size, flash_attn, kv_cache, web_search_enabled = defaults[:5]
         token_callback, done_callback = args
         session_id = defaults[7]
+        img_arg = defaults[8]
+        vis_enabled_arg = defaults[9]
     elif len(args) == 3 and (callable(args[0]) or (isinstance(args[0], str) and not str(args[0]).isdigit())):
         threads, ctx_size, flash_attn, kv_cache, web_search_enabled = defaults[:5]
         token_callback, done_callback, session_id = args
+        img_arg = defaults[8]
+        vis_enabled_arg = defaults[9]
+    elif len(args) == 4 and (callable(args[0]) or (isinstance(args[0], str) and not str(args[0]).isdigit())):
+        threads, ctx_size, flash_attn, kv_cache, web_search_enabled = defaults[:5]
+        token_callback, done_callback, session_id, img_arg = args
+        vis_enabled_arg = defaults[9]
+    elif len(args) == 5 and (callable(args[0]) or (isinstance(args[0], str) and not str(args[0]).isdigit())):
+        threads, ctx_size, flash_attn, kv_cache, web_search_enabled = defaults[:5]
+        token_callback, done_callback, session_id, img_arg, vis_enabled_arg = args
     else:
         values = list(args) + defaults[len(args):]
-        threads, ctx_size, flash_attn, kv_cache, web_search_enabled, token_callback, done_callback, session_id = values[:8]
+        threads, ctx_size, flash_attn, kv_cache, web_search_enabled, token_callback, done_callback, session_id, img_arg, vis_enabled_arg = values[:10]
+
+    if not image_path and img_arg:
+        image_path = str(img_arg).strip()
+    if vis_enabled_arg is not None:
+        vision_enabled = bool(vis_enabled_arg)
 
     try:
         threads = int(threads)
@@ -1805,12 +1990,32 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
     log_info("Entering run_inference with model={0}, threads={1}, ctx_size={2}, flash_attn={3}, web_search={4}, session_id={5}".format(
         model_filename, threads, ctx_size, flash_attn, web_search_val, session_id or "none"))
     
-    if isinstance(user_message, list) and len(user_message) > 0:
-        current_query = user_message[-1].get("content", "")
+    if isinstance(user_message, dict):
+        if not image_path:
+            image_path = user_message.get("image_path") or user_message.get("image") or ""
+        current_query = user_message.get("content") or user_message.get("query") or user_message.get("text") or ""
+        recent_history = []
+    elif isinstance(user_message, tuple) and len(user_message) >= 2:
+        current_query = str(user_message[0])
+        if not image_path:
+            image_path = str(user_message[1])
+        recent_history = []
+    elif isinstance(user_message, list) and len(user_message) > 0:
+        last_item = user_message[-1]
+        if isinstance(last_item, dict):
+            current_query = last_item.get("content", "")
+            if not image_path:
+                image_path = last_item.get("image_path") or last_item.get("image") or ""
+        else:
+            current_query = str(last_item)
         recent_history = user_message[-5:-1] if len(user_message) > 1 else []
     else:
         current_query = str(user_message)
         recent_history = []
+
+    image_path = str(image_path or "").strip()
+    if image_path in ("null", "undefined"):
+        image_path = ""
 
     model_path = os.path.join(_ensure_models_dir(), model_filename)
 
@@ -1890,8 +2095,27 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
                 _emit_done(done_callback, ok=False, error_message="Inference canceled")
                 return
 
+            clean_img = normalize_image_path(image_path)
+            if clean_img and os.path.exists(clean_img) and mirage_vision and vision_enabled:
+                log_info("Analyzing image at: {0}".format(clean_img))
+                _emit_perception_status(token_callback, "started", image_path=clean_img)
+                try:
+                    obs = mirage_vision.get_image_perception(clean_img, vision_enabled=True)
+                    log_info("Mirage perception generated for {0} (length={1})".format(clean_img, len(obs) if obs else 0))
+                    log_debug("Visual Observation:\n{0}".format(obs))
+                except Exception as img_err:
+                    log_error("Image perception error: {0}".format(img_err))
+                finally:
+                    _emit_perception_status(token_callback, "finished", image_path=clean_img)
+
+            if cancel_token.is_set():
+                _emit_done(done_callback, ok=False, error_message="Inference canceled")
+                return
+
             context_msgs = web_context_msgs
-            prompt, boundary = get_prompt_and_boundary(model_filename, current_query, recent_history, context_msgs)
+            prompt, boundary = get_prompt_and_boundary(
+                model_filename, current_query, recent_history, context_msgs, image_path=clean_img, vision_enabled=vision_enabled
+            )
             log_debug("Constructed prompt: {0}".format(repr(prompt)))
 
             is_completion = "llama-completion" in cli_path
@@ -2090,9 +2314,9 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
             with INFERENCE_LOCK:
                 ACTIVE_TOKENS.discard(cancel_token)
             if process is not None:
-                if process.stdout is not None:
+                if process.stdout is not None and hasattr(process.stdout, "close"):
                     process.stdout.close()
-                if process.stderr is not None:
+                if process.stderr is not None and hasattr(process.stderr, "close"):
                     process.stderr.close()
             _unregister_process(process)
 
@@ -2215,6 +2439,11 @@ def get_release_notes():
 def initialize():
     _ensure_models_dir()
     init_db()
+    if mirage_vision and hasattr(mirage_vision, "initialize_mirage"):
+        try:
+            mirage_vision.initialize_mirage()
+        except Exception:
+            pass
     global LLAMA_CLI_READY
     
     cli_path = get_llama_cli_path()

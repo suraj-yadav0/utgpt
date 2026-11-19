@@ -770,6 +770,18 @@ class TestPonytailBackendSimplifications(unittest.TestCase):
                 self.assertEqual(history[1]["role"], "assistant")
                 self.assertEqual(history[1]["sources"], sources_json)
 
+    def test_add_and_load_chat_message_with_image_path(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_file = os.path.join(tmp_dir, "test_image.db")
+            with patch.object(backend, "DB_PATH", db_file):
+                backend.DB_INITIALIZED = False
+                sess_id = backend.add_chat_message("user", "Look at this", "session-img", "", "/tmp/photo.jpg")
+                history = backend.load_chat_history(sess_id)
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]["role"], "user")
+                self.assertEqual(history[0]["text"], "Look at this")
+                self.assertEqual(history[0]["image_path"], "/tmp/photo.jpg")
+
     def test_run_inference_web_search_grounding_and_sources(self):
         events = []
         fake_stdout = io.StringIO("Response with grounded info.")
