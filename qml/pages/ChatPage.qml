@@ -47,6 +47,8 @@ Page {
     property int ctxSize: 2048
     property string flashAttn: "auto"
     property string kvCache: "f16"
+    property bool batterySaver: false
+    property int autoUnloadMinutes: 10
     property bool webSearchEnabled: true
     property string webSearchMode: "auto"
     property bool mirageVisionEnabled: true
@@ -153,6 +155,7 @@ Page {
     function saveAssistantResponse(text) {
         if (!text) return
         var clean = text.trim()
+        clean = clean.replace(/\n*llama_completion:[^\n]*/g, "").replace(/\n*.*saving final output to session file[^\n]*/g, "").trim()
         if (clean && !clean.startsWith("Thinking") && !clean.startsWith(i18n.tr("Thinking")) && clean !== "..." && clean !== "Generation stopped by user.") {
             var sourcesJson = (activeSources && activeSources.length > 0) ? JSON.stringify(activeSources) : ""
             if (arguments.length > 1 && arguments[1]) {
@@ -329,7 +332,7 @@ Page {
 
         python.call(
             "backend.run_inference",
-            [model, history, temperature, maxTokens, threads, ctxSize, flashAttn, kvCache, webSearchMode, pendingRequestId, pendingRequestId, root.currentSessionId || ""],
+            [model, history, temperature, maxTokens, threads, ctxSize, flashAttn, kvCache, webSearchMode, pendingRequestId, pendingRequestId, root.currentSessionId || "", "", chatPage.mirageVisionEnabled, chatPage.batterySaver, chatPage.autoUnloadMinutes],
             function(result) {
                 if (result === false && isResponding) {
                     var lastIndex = messageModel.count - 1
@@ -382,7 +385,7 @@ Page {
             }
             python.call(
                 "backend.run_inference",
-                [model, history, temperature, maxTokens, threads, ctxSize, flashAttn, kvCache, webSearchMode, pendingRequestId, pendingRequestId, root.currentSessionId || newSessionId || "", currentImagePath, chatPage.mirageVisionEnabled],
+                [model, history, temperature, maxTokens, threads, ctxSize, flashAttn, kvCache, webSearchMode, pendingRequestId, pendingRequestId, root.currentSessionId || newSessionId || "", currentImagePath, chatPage.mirageVisionEnabled, chatPage.batterySaver, chatPage.autoUnloadMinutes],
                 function(result) {
                     if (result === false && isResponding) {
                         var lastIndex = messageModel.count - 1
@@ -1073,7 +1076,7 @@ Page {
         Rectangle {
             id: inputCard
             Layout.fillWidth: true
-            Layout.preferredHeight: units.gu(7.5)
+            Layout.preferredHeight: Math.min(units.gu(14), Math.max(units.gu(7.5), composer.implicitHeight + units.gu(3)))
             color: root.cardColor
             border.color: root.cardBorderColor
             border.width: 1
@@ -1122,14 +1125,24 @@ Page {
                     }
                 }
 
-                TextField {
+                TextArea {
                     id: composer
                     Layout.fillWidth: true
-                    Layout.preferredHeight: units.gu(4.5)
-                    Layout.alignment: Qt.AlignVCenter
+                    Layout.fillHeight: true
+                    Layout.topMargin: units.gu(1.2)
+                    Layout.bottomMargin: units.gu(1.2)
                     placeholderText: i18n.tr("Type a message...")
                     enabled: !chatPage.isResponding
-                    onAccepted: chatPage.sendMessage()
+                    autoSize: true
+                    maximumLineCount: 4
+                    Keys.onReturnPressed: function(event) {
+                        if (!(event.modifiers & Qt.ShiftModifier)) {
+                            event.accepted = true
+                            chatPage.sendMessage()
+                        } else {
+                            event.accepted = false
+                        }
+                    }
                 }
 
                 Button {
@@ -1171,7 +1184,8 @@ Page {
     // Welcome placeholder View
     Column {
         id: welcomeView
-        anchors.centerIn: parent
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: Math.max(units.gu(16), Math.round((parent.height - height) / 2))
         width: parent.width - units.gu(6)
         spacing: units.gu(2)
         visible: messageModel.count === 0
