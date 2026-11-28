@@ -2173,27 +2173,6 @@ def _ensure_llama_server(model_path, threads, ctx_size, flash_attn, kv_cache, ca
     return port
 
 
-def preload_model(model_filename, threads=4, ctx_size=2048, flash_attn="auto", kv_cache="f16", battery_saver=False, auto_unload_minutes=10):
-    if not model_filename:
-        return False
-    model_path = os.path.join(_ensure_models_dir(), model_filename)
-    if not os.path.exists(model_path):
-        return False
-    if battery_saver:
-        threads = min(int(threads), SAVER_THREADS)
-        ctx_size = min(int(ctx_size), SAVER_MAX_CTX)
-
-    def _bg():
-        port = _ensure_llama_server(model_path, int(threads), int(ctx_size), str(flash_attn or "auto"), str(kv_cache or "f16"))
-        if port:
-            _arm_idle_timer(auto_unload_minutes)
-
-    t = threading.Thread(target=_bg)
-    t.daemon = True
-    t.start()
-    return True
-
-
 def _run_server_completion(port, model_filename, prompt, temperature, max_tokens, stop_tokens, token_callback, done_callback, cancel_token):
     url = "http://127.0.0.1:{0}/completion".format(port)
     payload = json.dumps({
