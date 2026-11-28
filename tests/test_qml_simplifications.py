@@ -179,7 +179,7 @@ class DownloadPageSimplificationsTestCase(unittest.TestCase):
         self.assertRegex(self.text, r"leadingActions:\s*model\.ready\s*\?\s*deleteActions\s*:\s*null")
 
     def test_trailing_actions_and_redundant_action_blocks_removed(self):
-        self.assertNotIn("trailingActions:", self.text)
+        self.assertRegex(self.text, r"trailingActions:\s*model\.ready\s*\?\s*deleteActions\s*:\s*null")
         self.assertNotIn("id: downloadActions", self.text)
         self.assertNotIn("id: downloadingActions", self.text)
         self.assertNotIn("id: pausedActions", self.text)

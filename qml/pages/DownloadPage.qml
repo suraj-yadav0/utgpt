@@ -766,6 +766,7 @@ Page {
                 divider.visible: index < modelsList.count - 1
 
                 leadingActions: model.ready ? deleteActions : null
+                trailingActions: model.ready ? deleteActions : null
 
                 ListItemActions {
                     id: deleteActions
@@ -919,6 +920,21 @@ Page {
                                     downloadPage.startDownload(index)
                                 }
                             }
+                        }
+                    }
+
+                    Icon {
+                        name: "delete"
+                        visible: model.ready
+                        width: units.gu(2.2)
+                        height: units.gu(2.2)
+                        color: "#C7162B"
+                        Layout.alignment: Qt.AlignVCenter
+
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -units.gu(0.6)
+                            onClicked: downloadPage.deleteModel(index)
                         }
                     }
                 }
