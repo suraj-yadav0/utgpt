@@ -1264,6 +1264,14 @@ class TestPonytailBackendSimplifications(unittest.TestCase):
         self.assertTrue(backend.should_search_web("what time is it"))
         self.assertTrue(backend.should_search_web("what is today's date"))
 
+    def test_emit_token_filters_session_artifacts(self):
+        tokens = []
+        backend._emit_token(tokens.append, "Normal token ")
+        backend._emit_token(tokens.append, "llama_completion: 42 tokens")
+        backend._emit_token(tokens.append, "saving final output to session file /tmp/session")
+        backend._emit_token(tokens.append, "Final thought")
+        self.assertEqual(tokens, ["Normal token ", "Final thought"])
+
 
 if __name__ == "__main__":
     unittest.main()

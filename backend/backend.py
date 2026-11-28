@@ -8,6 +8,7 @@
 import os
 import subprocess
 import threading
+import socket
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -29,6 +30,25 @@ import operator as op
 import datetime
 from contextlib import contextmanager
 from html.parser import HTMLParser
+
+def _setup_bundled_dependencies():
+    try:
+        from PIL import Image
+        return
+    except ImportError:
+        pass
+    machine = platform.machine().lower()
+    arch = "aarch64" if ("aarch64" in machine or "arm64" in machine) else "x86_64"
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "cactus", arch),
+        f"/opt/click.ubuntu.com/utgpt.surajyadav/current/assets/cactus/{arch}",
+    ]
+    for c in candidates:
+        if os.path.isdir(c) and os.path.isdir(os.path.join(c, "PIL")) and c not in sys.path:
+            sys.path.insert(0, c)
+            break
+
+_setup_bundled_dependencies()
 
 try:
     from . import mirage_vision
@@ -652,18 +672,33 @@ LLAMA_CLI_PATH_BUNDLED = os.path.join(APP_DIR, "assets", "llama-cli")
 LLAMA_CLI_PATH_WRITABLE = os.path.join(MODELS_DIR, "llama-cli")
 LLAMA_COMPLETION_PATH_BUNDLED = os.path.join(APP_DIR, "assets", "llama-completion")
 LLAMA_COMPLETION_PATH_WRITABLE = os.path.join(MODELS_DIR, "llama-completion")
+LLAMA_SERVER_PATH_BUNDLED = os.path.join(APP_DIR, "assets", "llama-server")
+LLAMA_SERVER_PATH_WRITABLE = os.path.join(MODELS_DIR, "llama-server")
+
+MAX_HISTORY_MESSAGES = 20
+MAX_HISTORY_CHARS = 6000
+SAVER_HISTORY_MESSAGES = 12
+SAVER_HISTORY_CHARS = 4000
+SAVER_THREADS = 2
+SAVER_MAX_CTX = 1024
+SAVER_MAX_TOKENS = 256
+
+
+def _build_llama_env():
+    env = os.environ.copy()
+    ld_library_paths = [os.path.join(APP_DIR, "assets"), MODELS_DIR]
+    if "LD_LIBRARY_PATH" in env and env["LD_LIBRARY_PATH"]:
+        env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths + [env["LD_LIBRARY_PATH"]])
+    else:
+        env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths)
+    return env
+
 
 def is_binary_working(path):
     if not os.path.exists(path):
         return False
     try:
-        env = os.environ.copy()
-        ld_library_paths = [os.path.join(APP_DIR, "assets")]
-        if "LD_LIBRARY_PATH" in env:
-            env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths + [env["LD_LIBRARY_PATH"]])
-        else:
-            env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths)
-            
+        env = _build_llama_env()
         res = subprocess.run([path, "-h"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2)
         if res.returncode != 0:
             log_error("Binary check failed for {0} with return code {1}. Stderr: {2}".format(path, res.returncode, res.stderr))
@@ -682,6 +717,11 @@ def get_llama_completion_path():
     if is_binary_working(LLAMA_COMPLETION_PATH_BUNDLED):
         return LLAMA_COMPLETION_PATH_BUNDLED
     return LLAMA_COMPLETION_PATH_WRITABLE
+
+def get_llama_server_path():
+    if is_binary_working(LLAMA_SERVER_PATH_BUNDLED):
+        return LLAMA_SERVER_PATH_BUNDLED
+    return LLAMA_SERVER_PATH_WRITABLE
 
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
 INFERENCE_LOCK = threading.Lock()
@@ -947,6 +987,10 @@ def _emit_download_paused(callback_ref, name, filename, progress):
 
 
 def _emit_token(callback_ref, text):
+    if not text:
+        return
+    if "llama_completion:" in text or "saving final output to session file" in text:
+        return
     if callable(callback_ref):
         callback_ref(text)
         return
@@ -1323,7 +1367,7 @@ def _download_and_extract_tar(url):
                     if f:
                         with open(dest_path, "wb") as dest_file:
                             dest_file.write(f.read())
-                        if basename in ["llama-cli", "llama-completion"] or basename.endswith(".so") or ".so." in basename:
+                        if basename in ["llama-cli", "llama-completion", "llama-server"] or basename.endswith(".so") or ".so." in basename:
                             os.chmod(dest_path, 0o755)
                         extracted_any = True
                 elif member.islnk() or member.issym():
@@ -1603,14 +1647,6 @@ def delete_session(session_id):
         cursor = conn.cursor()
         cursor.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
         cursor.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-        return True
-
-def rename_session(session_id, title):
-    if not session_id or not title:
-        return False
-    with _get_db_context() as conn:
-        cursor = conn.cursor()
-        cursor.execute("UPDATE sessions SET title = ? WHERE id = ?", (title.strip(), session_id))
         return True
 
 def load_chat_history(session_id=None):
@@ -1937,10 +1973,288 @@ def get_prompt_and_boundary(model_filename, current_query, recent_history, conte
 
     return prompt, boundary
 
+def _bound_recent_history(recent_history, max_messages=MAX_HISTORY_MESSAGES, max_chars=MAX_HISTORY_CHARS):
+    if not recent_history or not isinstance(recent_history, list):
+        return []
+    recent = recent_history[-max_messages:]
+    picked = []
+    total_chars = 0
+    for msg in reversed(recent):
+        content = msg.get("content", "") if isinstance(msg, dict) else str(msg)
+        msg_len = len(content)
+        if picked and total_chars + msg_len > max_chars:
+            break
+        total_chars += msg_len
+        picked.insert(0, msg)
+    return picked
+
+
+_SERVER_LOCK = threading.Lock()
+_SERVER_STATE = {
+    "process": None,
+    "port": None,
+    "model_path": None,
+    "threads": None,
+    "ctx_size": None,
+    "flash_attn": None,
+    "kv_cache": None,
+    "idle_timer": None,
+    "auto_unload_minutes": 10,
+}
+
+
+def _find_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _clear_idle_timer_locked():
+    timer = _SERVER_STATE.get("idle_timer")
+    if timer is not None:
+        try:
+            timer.cancel()
+        except Exception:
+            pass
+        _SERVER_STATE["idle_timer"] = None
+
+
+def _arm_idle_timer(auto_unload_minutes):
+    try:
+        minutes = int(auto_unload_minutes)
+    except (ValueError, TypeError):
+        minutes = 10
+    with _SERVER_LOCK:
+        _clear_idle_timer_locked()
+        _SERVER_STATE["auto_unload_minutes"] = minutes
+        if minutes <= 0 or _SERVER_STATE.get("process") is None:
+            return
+        timer = threading.Timer(minutes * 60.0, unload_model)
+        timer.daemon = True
+        timer.start()
+        _SERVER_STATE["idle_timer"] = timer
+
+
+def unload_model():
+    with _SERVER_LOCK:
+        _clear_idle_timer_locked()
+        proc = _SERVER_STATE.get("process")
+        _SERVER_STATE["process"] = None
+        _SERVER_STATE["port"] = None
+        _SERVER_STATE["model_path"] = None
+        _SERVER_STATE["threads"] = None
+        _SERVER_STATE["ctx_size"] = None
+        _SERVER_STATE["flash_attn"] = None
+        _SERVER_STATE["kv_cache"] = None
+    if proc is not None:
+        _terminate_process(proc)
+        log_info("Unloaded persistent llama-server from memory")
+    _send_event("model_status", {"loaded": False, "model": ""})
+    return True
+
+
+def get_loaded_model_status():
+    server_path = get_llama_server_path()
+    with _SERVER_LOCK:
+        proc = _SERVER_STATE.get("process")
+        alive = proc is not None and proc.poll() is None
+        model_path = _SERVER_STATE.get("model_path") if alive else None
+    return {
+        "loaded": bool(alive and model_path),
+        "model": os.path.basename(model_path) if model_path else "",
+        "engine": "server" if alive else "subprocess",
+        "server_available": os.path.exists(server_path),
+    }
+
+
+def _ensure_llama_server(model_path, threads, ctx_size, flash_attn, kv_cache, cancel_token=None):
+    server_path = get_llama_server_path()
+    if not os.path.exists(server_path):
+        return None
+    if not os.access(server_path, os.X_OK):
+        try:
+            os.chmod(server_path, 0o755)
+        except OSError as chmod_err:
+            log_error("Cannot mark llama-server executable: {0}".format(chmod_err))
+            return None
+    if not os.access(server_path, os.X_OK):
+        return None
+
+    with _SERVER_LOCK:
+        _clear_idle_timer_locked()
+        proc = _SERVER_STATE.get("process")
+        if (
+            proc is not None
+            and proc.poll() is None
+            and _SERVER_STATE.get("model_path") == model_path
+            and _SERVER_STATE.get("threads") == threads
+            and _SERVER_STATE.get("ctx_size") == ctx_size
+            and _SERVER_STATE.get("flash_attn") == flash_attn
+            and _SERVER_STATE.get("kv_cache") == kv_cache
+        ):
+            return _SERVER_STATE["port"]
+
+    if proc is not None:
+        unload_model()
+
+    port = _find_free_port()
+    batch_size = min(512, max(32, ctx_size))
+    ubatch_size = min(256, batch_size)
+    cmd = [
+        server_path,
+        "-m", model_path,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "-t", str(int(threads)),
+        "-tb", str(int(threads)),
+        "-c", str(int(ctx_size)),
+        "-b", str(batch_size),
+        "-ub", str(ubatch_size),
+        "-fa", str(flash_attn),
+        "--no-webui",
+    ]
+    if kv_cache in ("q8_0", "q4_0"):
+        cmd.extend(["-ctk", kv_cache, "-ctv", kv_cache])
+
+    env = _build_llama_env()
+    preexec = _preexec_set_pdeathsig if sys.platform.startswith("linux") else None
+    log_info("Starting persistent llama-server on port {0} for {1}".format(port, os.path.basename(model_path)))
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env,
+            preexec_fn=preexec,
+        )
+    except Exception as popen_err:
+        log_error("Failed to start llama-server ({0}), falling back to subprocess".format(popen_err))
+        return None
+
+    health_url = "http://127.0.0.1:{0}/health".format(port)
+    deadline = time.time() + 45.0
+    ready = False
+    while time.time() < deadline:
+        if cancel_token is not None and cancel_token.is_set():
+            _terminate_process(proc)
+            return None
+        if proc.poll() is not None:
+            err = b""
+            try:
+                err = proc.stderr.read() if proc.stderr else b""
+            except Exception:
+                pass
+            log_error("llama-server exited early ({0}): {1}".format(proc.returncode, err.decode("utf-8", errors="replace")))
+            return None
+        try:
+            with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    ready = True
+                    break
+        except Exception:
+            time.sleep(0.15)
+
+    if not ready:
+        _terminate_process(proc)
+        log_error("Timed out waiting for llama-server /health on port {0}".format(port))
+        return None
+
+    with _SERVER_LOCK:
+        _SERVER_STATE["process"] = proc
+        _SERVER_STATE["port"] = port
+        _SERVER_STATE["model_path"] = model_path
+        _SERVER_STATE["threads"] = threads
+        _SERVER_STATE["ctx_size"] = ctx_size
+        _SERVER_STATE["flash_attn"] = flash_attn
+        _SERVER_STATE["kv_cache"] = kv_cache
+
+    _send_event("model_status", {"loaded": True, "model": os.path.basename(model_path)})
+    return port
+
+
+def preload_model(model_filename, threads=4, ctx_size=2048, flash_attn="auto", kv_cache="f16", battery_saver=False, auto_unload_minutes=10):
+    if not model_filename:
+        return False
+    model_path = os.path.join(_ensure_models_dir(), model_filename)
+    if not os.path.exists(model_path):
+        return False
+    if battery_saver:
+        threads = min(int(threads), SAVER_THREADS)
+        ctx_size = min(int(ctx_size), SAVER_MAX_CTX)
+
+    def _bg():
+        port = _ensure_llama_server(model_path, int(threads), int(ctx_size), str(flash_attn or "auto"), str(kv_cache or "f16"))
+        if port:
+            _arm_idle_timer(auto_unload_minutes)
+
+    t = threading.Thread(target=_bg)
+    t.daemon = True
+    t.start()
+    return True
+
+
+def _run_server_completion(port, model_filename, prompt, temperature, max_tokens, stop_tokens, token_callback, done_callback, cancel_token):
+    url = "http://127.0.0.1:{0}/completion".format(port)
+    payload = json.dumps({
+        "prompt": prompt,
+        "n_predict": int(max_tokens),
+        "temperature": float(temperature),
+        "stop": stop_tokens,
+        "stream": True,
+        "cache_prompt": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        method="POST",
+    )
+
+    has_emitted_content = False
+    if "deepseek-r1" in model_filename.lower():
+        _emit_token(token_callback, "<think>\n")
+        has_emitted_content = True
+
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for raw_line in resp:
+            if cancel_token.is_set():
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except ValueError:
+                continue
+            text = chunk.get("content", "")
+            if text:
+                if not has_emitted_content:
+                    text = text.lstrip()
+                    if not text:
+                        continue
+                    has_emitted_content = True
+                for marker in ("<|im_end|>", "</im_end>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "</s>"):
+                    text = text.replace(marker, "")
+                if text:
+                    _emit_token(token_callback, text)
+            if chunk.get("stop"):
+                break
+
+    if not cancel_token.is_set():
+        _emit_done(done_callback, ok=True, error_message="")
+    return True
+
+
 def run_inference(model_filename, user_message, temperature, max_tokens, *args, **kwargs):
-    defaults = [4, 2048, "auto", "f16", False, None, None, "", "", True]
+    defaults = [4, 2048, "auto", "f16", False, None, None, "", "", True, False, 10]
     image_path = kwargs.get("image_path", "")
     vision_enabled = kwargs.get("vision_enabled", True)
+    battery_saver = bool(kwargs.get("battery_saver", False))
+    auto_unload_minutes = kwargs.get("auto_unload_minutes", 10)
 
     if len(args) == 2 and (callable(args[0]) or (isinstance(args[0], str) and not str(args[0]).isdigit())):
         threads, ctx_size, flash_attn, kv_cache, web_search_enabled = defaults[:5]
@@ -1962,7 +2276,11 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args, 
         token_callback, done_callback, session_id, img_arg, vis_enabled_arg = args
     else:
         values = list(args) + defaults[len(args):]
-        threads, ctx_size, flash_attn, kv_cache, web_search_enabled, token_callback, done_callback, session_id, img_arg, vis_enabled_arg = values[:10]
+        threads, ctx_size, flash_attn, kv_cache, web_search_enabled, token_callback, done_callback, session_id, img_arg, vis_enabled_arg, saver_arg, unload_arg = values[:12]
+        if "battery_saver" not in kwargs:
+            battery_saver = bool(saver_arg)
+        if "auto_unload_minutes" not in kwargs:
+            auto_unload_minutes = unload_arg
 
     if not image_path and img_arg:
         image_path = str(img_arg).strip()
@@ -1977,6 +2295,13 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args, 
         ctx_size = int(ctx_size)
     except (ValueError, TypeError):
         ctx_size = 2048
+    if battery_saver:
+        threads = min(threads, SAVER_THREADS)
+        ctx_size = min(ctx_size, SAVER_MAX_CTX)
+        try:
+            max_tokens = min(int(max_tokens), SAVER_MAX_TOKENS)
+        except (ValueError, TypeError):
+            max_tokens = SAVER_MAX_TOKENS
     session_id = str(session_id or "").strip()
     if session_id in ("null", "undefined"):
         session_id = ""
@@ -2012,10 +2337,14 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args, 
                 image_path = last_item.get("image_path") or last_item.get("image") or ""
         else:
             current_query = str(last_item)
-        recent_history = user_message[-5:-1] if len(user_message) > 1 else []
+        recent_history = user_message[-21:-1] if len(user_message) > 1 else []
     else:
         current_query = str(user_message)
         recent_history = []
+
+    hist_limit = SAVER_HISTORY_MESSAGES if battery_saver else MAX_HISTORY_MESSAGES
+    char_limit = SAVER_HISTORY_CHARS if battery_saver else MAX_HISTORY_CHARS
+    recent_history = _bound_recent_history(recent_history, max_messages=hist_limit, max_chars=char_limit)
 
     image_path = str(image_path or "").strip()
     if image_path in ("null", "undefined"):
@@ -2034,7 +2363,8 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args, 
         return False
 
     cli_path = get_llama_completion_path() if os.path.exists(get_llama_completion_path()) else get_llama_cli_path()
-    if not os.path.exists(cli_path):
+    server_path = get_llama_server_path()
+    if not os.path.exists(cli_path) and not os.path.exists(server_path):
         global LLAMA_CLI_ERROR, LLAMA_CLI_DOWNLOADING
         if LLAMA_CLI_ERROR:
             error_msg = "Missing inference engine. Downloader error: " + str(LLAMA_CLI_ERROR)
@@ -2174,6 +2504,21 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args, 
             for token in stop_tokens:
                 additional_args.extend(["-r", token])
 
+            # Fast path: keep model warm in persistent llama-server when available
+            if os.path.exists(server_path):
+                port = _ensure_llama_server(model_path, threads, ctx_size, flash_attn, kv_cache, cancel_token=cancel_token)
+                if port:
+                    try:
+                        _run_server_completion(
+                            port, model_filename, prompt, temperature, max_tokens,
+                            stop_tokens, token_callback, done_callback, cancel_token
+                        )
+                        _arm_idle_timer(auto_unload_minutes)
+                        return
+                    except Exception as srv_err:
+                        log_error("llama-server completion failed, falling back to subprocess: {0}".format(srv_err))
+                        unload_model()
+
             if is_completion and session_id:
                 cache_dir = _ensure_prompt_cache_dir()
                 safe_session = re.sub(r'[^a-zA-Z0-9_-]', '_', str(session_id))
@@ -2210,12 +2555,7 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args, 
                 ]
             args.extend(additional_args)
 
-            env = os.environ.copy()
-            ld_library_paths = [os.path.join(APP_DIR, "assets")]
-            if "LD_LIBRARY_PATH" in env:
-                env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths + [env["LD_LIBRARY_PATH"]])
-            else:
-                env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths)
+            env = _build_llama_env()
 
             if cancel_token.is_set():
                 _emit_done(done_callback, ok=False, error_message="Inference canceled")
@@ -2294,6 +2634,11 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args, 
                         output_buffer = output_buffer.lstrip()
                     for marker in (" [end of text]", "[end of text]", "<|im_end|>", "</im_end>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "</s>"):
                         output_buffer = output_buffer.replace(marker, "")
+                    if "llama_completion:" in output_buffer:
+                        output_buffer = output_buffer.split("llama_completion:")[0]
+                    if "saving final output to session file" in output_buffer:
+                        output_buffer = output_buffer.split("saving final output to session file")[0]
+                    output_buffer = output_buffer.rstrip()
                     if output_buffer:
                         log_debug("Emitting remaining buffer content: {0}".format(repr(output_buffer)))
                         _emit_token(token_callback, output_buffer)
@@ -2340,6 +2685,7 @@ def stop_all_inference():
         _terminate_process(process)
 
 atexit.register(stop_all_inference)
+atexit.register(unload_model)
 
 
 def import_local_model_thread(file_url, request_id):
@@ -2419,6 +2765,237 @@ def import_local_model(file_url):
     )
     thread.start()
     return request_id
+
+
+def list_hf_gguf_files(repo):
+    clean_repo = str(repo or "").strip().strip("/")
+    if "/" not in clean_repo or len(clean_repo.split("/")) != 2:
+        return {
+            "ok": False,
+            "error": 'Repo must look like "owner/name", e.g. bartowski/Qwen2.5-0.5B-Instruct-GGUF',
+            "files": [],
+        }
+    api_url = "https://huggingface.co/api/models/{0}".format(clean_repo)
+    try:
+        req = urllib.request.Request(api_url, headers={"User-Agent": "UTGPT/0.1"})
+        with _urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            msg = "This repo is gated or private. Use a public *-GGUF mirror instead."
+        elif e.code == 404:
+            msg = "Hugging Face repo not found (404). Check the repo id."
+        else:
+            msg = "Hugging Face API error ({0}).".format(e.code)
+        return {"ok": False, "error": msg, "files": []}
+    except Exception as e:
+        return {"ok": False, "error": str(e), "files": []}
+
+    siblings = data.get("siblings") or []
+    gguf_files = [
+        s.get("rfilename", "")
+        for s in siblings
+        if isinstance(s, dict)
+        and str(s.get("rfilename", "")).lower().endswith(".gguf")
+        and "/" not in str(s.get("rfilename", ""))
+    ]
+
+    def _quant_rank(fname):
+        low = fname.lower()
+        if "q4_k_m" in low:
+            return 0
+        if "q4" in low:
+            return 1
+        if "q5" in low:
+            return 2
+        if "q8" in low:
+            return 3
+        return 4
+
+    gguf_files.sort(key=lambda f: (_quant_rank(f), f.lower()))
+    if not gguf_files:
+        return {"ok": False, "error": "No .gguf files found in that repo.", "files": []}
+
+    items = []
+    for fname in gguf_files:
+        encoded_file = urllib.parse.quote(fname, safe="/")
+        items.append({
+            "filename": fname,
+            "url": "https://huggingface.co/{0}/resolve/main/{1}".format(clean_repo, encoded_file),
+        })
+    return {"ok": True, "repo": clean_repo, "files": items}
+
+
+def download_model_from_url(url, display_name="", request_id=None):
+    clean_url = str(url or "").strip()
+    if not re.match(r"^https://", clean_url, re.IGNORECASE):
+        return {"ok": False, "error": "Enter a direct https:// link to a .gguf file."}
+    path_part = clean_url.split("?")[0].split("#")[0]
+    base_name = path_part.split("/")[-1]
+    if not base_name.lower().endswith(".gguf"):
+        return {"ok": False, "error": "URL must point directly to a .gguf file."}
+
+    name = str(display_name or "").strip() or base_name
+    req_id = request_id or ("url-download-" + str(int(time.time() * 1000)))
+    started = download_model(name, clean_url, req_id)
+    return {
+        "ok": bool(started),
+        "name": name,
+        "filename": base_name,
+        "url": clean_url,
+        "requestId": req_id,
+    }
+
+
+def _ensure_exports_dir():
+    primary = os.path.expanduser("~/.local/share/utgpt.surajyadav/exports")
+    try:
+        os.makedirs(primary, exist_ok=True)
+        return primary
+    except OSError:
+        fallback = os.path.join("/tmp", "utgpt_exports")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+
+def _sanitize_export_name(title):
+    clean = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(title or "").lower()).strip("-")[:32]
+    return clean or "chat"
+
+
+def export_session(session_id, fmt="markdown"):
+    if not session_id:
+        return {"ok": False, "error": "No active session to export."}
+    messages = load_chat_history(session_id)
+    if not messages:
+        return {"ok": False, "error": "Session has no messages to export."}
+
+    sessions = get_sessions()
+    title = "UTGPT Chat"
+    for s in sessions:
+        if s.get("id") == session_id:
+            title = s.get("title") or title
+            break
+
+    fmt_clean = str(fmt or "markdown").lower().strip()
+    ext = "md" if fmt_clean == "markdown" else ("json" if fmt_clean == "json" else "txt")
+
+    if fmt_clean == "json":
+        content = json.dumps({"id": session_id, "title": title, "messages": messages}, indent=2, ensure_ascii=False)
+    elif fmt_clean == "text":
+        lines = ["=== {0} ===".format(title), ""]
+        for m in messages:
+            role = str(m.get("role", "user")).capitalize()
+            lines.append("[{0}]:".format(role))
+            if m.get("image_path"):
+                lines.append("[Image: {0}]".format(os.path.basename(m["image_path"])))
+            lines.append(m.get("text", ""))
+            lines.append("")
+        content = "\n".join(lines)
+    else:
+        lines = ["# {0}".format(title), "", "---", ""]
+        for m in messages:
+            role = "User" if m.get("role") == "user" else "Assistant"
+            lines.append("### {0}".format(role))
+            lines.append("")
+            if m.get("image_path"):
+                lines.append("*[Attached image: {0}]*".format(os.path.basename(m["image_path"])))
+                lines.append("")
+            lines.append(m.get("text", ""))
+            lines.append("")
+        content = "\n".join(lines)
+
+    exports_dir = _ensure_exports_dir()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    fname = "{0}-{1}.{2}".format(_sanitize_export_name(title), stamp, ext)
+    out_path = os.path.join(exports_dir, fname)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return {"ok": True, "path": out_path, "content": content, "format": fmt_clean}
+
+
+def export_all_sessions():
+    sessions = get_sessions()
+    bundle = []
+    for s in sessions:
+        sid = s.get("id")
+        if not sid:
+            continue
+        bundle.append({
+            "id": sid,
+            "title": s.get("title", "Chat"),
+            "updated_at": s.get("updated_at", ""),
+            "messages": load_chat_history(sid),
+        })
+    exports_dir = _ensure_exports_dir()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_path = os.path.join(exports_dir, "utgpt-backup-{0}.json".format(stamp))
+    content = json.dumps(bundle, indent=2, ensure_ascii=False)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return {"ok": True, "path": out_path, "count": len(bundle)}
+
+
+def import_sessions_json(file_url):
+    parsed = urllib.parse.urlparse(str(file_url or ""))
+    source_path = urllib.request.url2pathname(parsed.path) if parsed.scheme == "file" else str(file_url or "")
+    if not source_path or not os.path.exists(source_path):
+        return {"ok": False, "error": "Backup file not found.", "imported": 0}
+    try:
+        with open(source_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as e:
+        return {"ok": False, "error": "Invalid JSON backup: {0}".format(e), "imported": 0}
+
+    if isinstance(raw, dict):
+        items = [raw]
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return {"ok": False, "error": "Unsupported backup format.", "imported": 0}
+
+    existing_titles_times = {(s.get("title"), s.get("created_at")) for s in get_sessions()}
+    imported = 0
+    with _get_db_context() as conn:
+        cursor = conn.cursor()
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            msgs = entry.get("messages")
+            if not isinstance(msgs, list) or not msgs:
+                continue
+            title = str(entry.get("title") or "Imported Chat")[:60]
+            created_at = entry.get("created_at") or entry.get("createdAt") or time.time()
+            try:
+                created_at = float(created_at)
+            except (ValueError, TypeError):
+                created_at = time.time()
+            if (title, created_at) in existing_titles_times:
+                continue
+            cursor.execute("INSERT INTO sessions (title, created_at) VALUES (?, ?)", (title, created_at))
+            new_sid = cursor.lastrowid
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role") or "user")
+                text = m.get("text") if "text" in m else m.get("content", "")
+                ts = m.get("timestamp") or created_at
+                try:
+                    ts = float(ts)
+                except (ValueError, TypeError):
+                    ts = created_at
+                sources = m.get("sources") or ""
+                if not isinstance(sources, str):
+                    sources = json.dumps(sources)
+                img_path = str(m.get("image_path") or "")
+                cursor.execute(
+                    "INSERT INTO messages (session_id, role, text, timestamp, sources, image_path) VALUES (?, ?, ?, ?, ?, ?)",
+                    (new_sid, role, str(text or ""), ts, sources, img_path),
+                )
+            existing_titles_times.add((title, created_at))
+            imported += 1
+        conn.commit()
+    return {"ok": True, "imported": imported}
 
 
 def get_release_notes():
