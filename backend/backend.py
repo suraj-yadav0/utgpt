@@ -558,6 +558,62 @@ class WikipediaKnowledgeProvider(GroundingProvider):
         return []
 
 
+class _PlainTextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self._skip = 0
+        self.parts = []
+        self.in_title = False
+        self.title = ""
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in ("script", "style", "noscript"):
+            self._skip += 1
+        elif t == "title":
+            self.in_title = True
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ("script", "style", "noscript") and self._skip > 0:
+            self._skip -= 1
+        elif t == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+        elif self._skip == 0 and data.strip():
+            self.parts.append(data.strip())
+
+
+class UrlReaderProvider(GroundingProvider):
+    name = "url_reader"
+
+    def can_handle(self, query):
+        return bool(re.search(r"https?://[^\s<>\"']+", query or ""))
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        match = re.search(r"https?://[^\s<>\"']+", query or "")
+        if not match:
+            return []
+        url = match.group(0).rstrip(".,);")
+        req = urllib.request.Request(url, headers={"User-Agent": "UTGPT/0.1"})
+        try:
+            with _urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(262144).decode("utf-8", errors="ignore")
+        except Exception as e:
+            log_error("URL fetch failed for '{0}': {1}".format(url, e))
+            return []
+        # ponytail: strips HTML tags directly via stdlib; swap for readability if article extraction is needed
+        parser = _PlainTextExtractor()
+        parser.feed(raw)
+        text = re.sub(r"\s+", " ", " ".join(parser.parts)).strip()[:2500]
+        if not text:
+            return []
+        return [{"title": parser.title.strip() or url, "snippet": text, "url": url}]
+
+
 class DuckDuckGoLiteProvider(GroundingProvider):
     name = "ddg_lite"
 
@@ -590,6 +646,7 @@ class RetrievalPipeline:
                 LocalTimeDateProvider(),
                 WeatherProvider(),
                 WikipediaKnowledgeProvider(),
+                UrlReaderProvider(),
                 DuckDuckGoLiteProvider(),
             ]
         else:
@@ -618,6 +675,8 @@ class RetrievalPipeline:
                             results.append(item)
                         if len(results) >= num_results:
                             return results[:num_results]
+                    if provider.name != "ddg_lite":
+                        return results[:num_results]
             except Exception as e:
                 log_error("Provider '{0}' failed for query '{1}': {2}".format(provider.name, clean_q, e))
 
@@ -999,42 +1058,6 @@ def _emit_token(callback_ref, text):
             "requestId": str(callback_ref),
             "text": text
         })
-
-
-def should_search_web(query):
-    if not query:
-        return False
-    q = query.lower().strip()
-
-    # Explicit lookup commands or URLs
-    if re.search(r"\b(search(\s+the\s+web)?|look\s+up|google|check\s+online|find\s+online)\b", q) or "http://" in q or "https://" in q or "www." in q:
-        return True
-
-    # Temporal cues indicating real-time freshness
-    if re.search(r"\b(today|yesterday|tomorrow|tonight|currently|current|latest|newest|recent|recently|upcoming|this\s+(week|month|year)|right\s+now|now)\b", q):
-        return True
-
-    # Recent and current calendar years
-    if re.search(r"\b(202[4-9]|203[0-9])\b", q):
-        return True
-
-    # Real-time entities, financial, weather, and fast-moving topics
-    if re.search(r"\b(weather|forecast|temperature|rain|raining|snow|snowing|humidity|stock(\s+price)?|crypto|bitcoin|btc|eth|news|headlines?|breaking\s+news|release\s+date|changelog|patch\s+notes)\b", q):
-        return True
-
-    # Dynamic roles, scores, or event outcomes
-    if re.search(r"\b(who\s+won|score\s+of|game\s+score|standings|who\s+is\s+the\s+(current|new)?\s*(ceo|president|prime\s+minister))\b", q):
-        return True
-
-    # Mathematical calculations
-    if evaluate_math_expression(query) is not None:
-        return True
-
-    # Current date and time inquiries
-    if evaluate_datetime_query(query) is not None:
-        return True
-
-    return False
 
 
 def _emit_search_status(callback_ref, phase, query="", count=0, sources=None):
@@ -1879,11 +1902,17 @@ def get_prompt_and_boundary(model_filename, current_query, recent_history, conte
             current_tokens += msg_tok
 
     context_str = ""
+    user_context_str = ""
     if allowed_context_msgs:
         for msg in allowed_context_msgs:
             text_cleaned = msg.get("text", "").strip()
             if text_cleaned:
-                context_str += f"{text_cleaned}\n\n"
+                if msg.get("role") == "user":
+                    user_context_str += f"{text_cleaned}\n\n"
+                else:
+                    context_str += f"{text_cleaned}\n\n"
+    if user_context_str:
+        effective_query = f"{user_context_str}{effective_query}"
 
     base_system = "You are a helpful assistant."
     if vision_active:
@@ -2288,12 +2317,7 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args, 
     kv_cache = str(kv_cache or "f16")
     web_search_val = web_search_enabled
     web_search_str = str(web_search_val).lower().strip()
-    if web_search_str in ("auto", "smart"):
-        web_search_mode = "auto"
-    elif web_search_str in ("true", "1", "on"):
-        web_search_mode = "on"
-    else:
-        web_search_mode = "off"
+    web_search_mode = "on" if web_search_str in ("true", "1", "on") else "off"
 
     log_info("Entering run_inference with model={0}, threads={1}, ctx_size={2}, flash_attn={3}, web_search={4}, session_id={5}".format(
         model_filename, threads, ctx_size, flash_attn, web_search_val, session_id or "none"))
@@ -2367,21 +2391,23 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args, 
                 return
 
             web_context_msgs = []
-            should_search = False
-            if web_search_mode == "on":
-                should_search = True
-            elif web_search_mode == "auto":
-                should_search = should_search_web(current_query)
+            should_search = (web_search_mode == "on")
 
             if should_search:
                 search_query = clean_search_query(current_query)
+                is_local_tool = (
+                    evaluate_math_expression(current_query) is not None
+                    or evaluate_datetime_query(current_query) is not None
+                )
                 log_info("Performing web search (mode={0}) for query: {1} (raw: {2})".format(web_search_mode, search_query, current_query))
-                _emit_search_status(token_callback, "started", query=search_query)
+                if not is_local_tool:
+                    _emit_search_status(token_callback, "started", query=search_query)
                 try:
                     search_results = search_web(search_query, num_results=3)
                     if search_results:
                         sources = [{"title": res.get("title", ""), "url": res.get("url", "")} for res in search_results]
-                        _emit_search_status(token_callback, "found", query=search_query, count=len(sources), sources=sources)
+                        if not is_local_tool:
+                            _emit_search_status(token_callback, "found", query=search_query, count=len(sources), sources=sources)
                         if token_callback and not callable(token_callback):
                             _send_event("web_search_sources", {
                                 "requestId": str(token_callback),
@@ -2398,11 +2424,12 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args, 
                             snippet = res.get('snippet', '')
                             url = res.get('url', '')
                             formatted_web += f"[{idx}] Title: {title}\n    Snippet: {snippet}\n    Source: {url}\n\n"
-                        web_context_msgs = [{"role": "system", "text": formatted_web}]
+                        web_context_msgs = [{"role": "user", "text": formatted_web}]
                     else:
                         log_info("Web search returned no results, relying on model knowledge.")
                 finally:
-                    _emit_search_status(token_callback, "finished")
+                    if not is_local_tool:
+                        _emit_search_status(token_callback, "finished")
 
             if cancel_token.is_set():
                 _emit_done(done_callback, ok=False, error_message="Inference canceled")

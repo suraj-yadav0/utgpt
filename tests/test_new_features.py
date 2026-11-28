@@ -200,3 +200,49 @@ def test_ensure_llama_server_handles_non_executable_and_popen_error(tmp_path, mo
     # Verify _ensure_llama_server attempted to make it executable
     assert os.access(str(srv), os.X_OK)
 
+
+def test_url_reader_provider_extracts_plain_text():
+    html = b"<html><head><title>Test Page</title><style>body{}</style></head><body><h1>Hello</h1><script>evil()</script><p>World</p></body></html>"
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = html
+    mock_resp.__enter__.return_value = mock_resp
+
+    provider = backend.UrlReaderProvider()
+    assert provider.can_handle("summarize https://example.com/post") is True
+    with patch.object(backend, "_urlopen", return_value=mock_resp):
+        items = provider.resolve("summarize https://example.com/post")
+    assert len(items) == 1
+    assert items[0]["title"] == "Test Page"
+    assert "Hello" in items[0]["snippet"]
+    assert "World" in items[0]["snippet"]
+    assert "evil" not in items[0]["snippet"]
+
+
+def test_retrieval_pipeline_stops_after_tier1_hit():
+    mock_wiki = MagicMock()
+    mock_wiki.name = "wikipedia"
+    mock_wiki.can_handle.return_value = True
+    mock_wiki.resolve.return_value = [{"title": "Python", "snippet": "A language", "url": "https://en.wikipedia.org/wiki/Python"}]
+
+    mock_ddg = MagicMock()
+    mock_ddg.name = "ddg_lite"
+    mock_ddg.can_handle.return_value = True
+
+    pipeline = backend.RetrievalPipeline(providers=[mock_wiki, mock_ddg])
+    results = pipeline.resolve("Python", num_results=3)
+    assert len(results) == 1
+    mock_ddg.resolve.assert_not_called()
+
+
+def test_user_role_context_stays_out_of_system_prompt():
+    prompt, _ = backend.get_prompt_and_boundary(
+        "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        "What is the weather?",
+        [],
+        [{"role": "user", "text": "Real-time Web Search Results: Sunny 22C"}],
+    )
+    sys_block = prompt.split("<|im_end|>")[0]
+    assert "Sunny 22C" not in sys_block
+    assert "Sunny 22C" in prompt
+
+
