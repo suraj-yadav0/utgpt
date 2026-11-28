@@ -39,6 +39,17 @@ Page {
 
     property var python
     property bool backendReady: false
+    property string activeFilter: "all"
+    property string sortOrder: "default"
+
+    function parseSizeMb(sizeStr) {
+        if (!sizeStr) return 1500
+        var s = String(sizeStr).toLowerCase().replace("~", "").trim()
+        var num = parseFloat(s)
+        if (isNaN(num)) return 1500
+        if (s.indexOf("gb") >= 0) return num * 1024
+        return num
+    }
 
     function updateDownloadStates(states) {
         for (var row = 0; row < modelsList.count; row++) {
@@ -222,7 +233,7 @@ Page {
     function populateModelsFromCatalog() {
         if (!root.modelCatalog || root.modelCatalog.length === 0) return;
         modelsList.clear();
-        
+
         var filterText = "";
         try {
             if (typeof searchInput !== "undefined" && searchInput) {
@@ -230,33 +241,63 @@ Page {
             }
         } catch(e) {}
 
+        var downloadedSet = {}
+        if (root.availableModels) {
+            for (var d = 0; d < root.availableModels.length; d++) {
+                downloadedSet[root.availableModels[d]] = true
+            }
+        }
+
+        var filtered = [];
         for (var i = 0; i < root.modelCatalog.length; i++) {
             var item = root.modelCatalog[i];
-            
+
             if (filterText.length > 0) {
                 var nameMatch = (item.name && item.name.toLowerCase().indexOf(filterText) >= 0);
                 var descMatch = (item.description && item.description.toLowerCase().indexOf(filterText) >= 0);
                 var devMatch = (item.developer && item.developer.toLowerCase().indexOf(filterText) >= 0);
                 var usageMatch = (item.usage && item.usage.toLowerCase().indexOf(filterText) >= 0);
-                
                 if (!nameMatch && !descMatch && !devMatch && !usageMatch) {
                     continue;
                 }
             }
 
+            if (downloadPage.activeFilter === "downloaded" && !downloadedSet[item.filename]) {
+                continue;
+            } else if (downloadPage.activeFilter === "recommended" && item.compatibility !== "green") {
+                continue;
+            } else if (downloadPage.activeFilter === "lightweight" && parseSizeMb(item.size) >= 1000) {
+                continue;
+            }
+
+            filtered.push(item);
+        }
+
+        if (downloadPage.sortOrder === "smallest") {
+            filtered.sort(function(a, b) {
+                return parseSizeMb(a.size) - parseSizeMb(b.size);
+            });
+        } else if (downloadPage.sortOrder === "name") {
+            filtered.sort(function(a, b) {
+                return String(a.name || "").localeCompare(String(b.name || ""));
+            });
+        }
+
+        for (var j = 0; j < filtered.length; j++) {
+            var m = filtered[j];
             modelsList.append({
-                name: item.name,
-                filename: item.filename,
-                size: item.size,
-                description: item.description,
-                url: item.url,
+                name: m.name,
+                filename: m.filename,
+                size: m.size,
+                description: m.description,
+                url: m.url,
                 progress: 0.0,
                 downloading: false,
                 paused: false,
                 ready: false,
                 requestId: "",
-                compatibility: item.compatibility || "yellow",
-                compatibilityText: item.compatibilityText || i18n.tr("Runs Fine")
+                compatibility: m.compatibility || "yellow",
+                compatibilityText: m.compatibilityText || i18n.tr("Runs Fine")
             });
         }
         refreshDownloadedModels();
@@ -598,6 +639,95 @@ Page {
                     
                     onTextChanged: {
                         downloadPage.populateModelsFromCatalog()
+                    }
+                }
+            }
+        }
+
+        // Filter & Sort Chips (Catalog tab)
+        Flickable {
+            visible: downloadPage.activeSourceTab === 0
+            Layout.fillWidth: true
+            Layout.leftMargin: units.gu(1.5)
+            Layout.rightMargin: units.gu(1.5)
+            Layout.preferredHeight: units.gu(4.2)
+            contentWidth: filterChipsRow.implicitWidth
+            clip: true
+
+            Row {
+                id: filterChipsRow
+                spacing: units.gu(0.8)
+                height: parent.height
+
+                Repeater {
+                    model: [
+                        { key: "all", label: i18n.tr("All") },
+                        { key: "downloaded", label: i18n.tr("Downloaded") },
+                        { key: "recommended", label: i18n.tr("Recommended") },
+                        { key: "lightweight", label: i18n.tr("< 1 GB") }
+                    ]
+                    delegate: Rectangle {
+                        height: units.gu(3.6)
+                        width: chipLabel.implicitWidth + units.gu(2.4)
+                        radius: units.gu(1.8)
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: downloadPage.activeFilter === modelData.key ? root.themeColor : root.cardColor
+                        border.color: downloadPage.activeFilter === modelData.key ? root.themeColor : root.cardBorderColor
+                        border.width: 1
+
+                        Label {
+                            id: chipLabel
+                            anchors.centerIn: parent
+                            text: modelData.label
+                            fontSize: "x-small"
+                            font.bold: downloadPage.activeFilter === modelData.key
+                            color: downloadPage.activeFilter === modelData.key ? "white" : root.bodyTextColor
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: {
+                                downloadPage.activeFilter = modelData.key
+                                downloadPage.populateModelsFromCatalog()
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: units.gu(3.6)
+                    width: sortChipLabel.implicitWidth + units.gu(2.4)
+                    radius: units.gu(1.8)
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: downloadPage.sortOrder !== "default" ? root.themeBgLight : root.cardColor
+                    border.color: downloadPage.sortOrder !== "default" ? root.themeColor : root.cardBorderColor
+                    border.width: 1
+
+                    Label {
+                        id: sortChipLabel
+                        anchors.centerIn: parent
+                        text: {
+                            if (downloadPage.sortOrder === "smallest") return i18n.tr("Sort: Smallest")
+                            if (downloadPage.sortOrder === "name") return i18n.tr("Sort: Name")
+                            return i18n.tr("Sort: Default")
+                        }
+                        fontSize: "x-small"
+                        font.bold: downloadPage.sortOrder !== "default"
+                        color: downloadPage.sortOrder !== "default" ? root.themeTextColor : root.bodyTextColor
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            if (downloadPage.sortOrder === "default") {
+                                downloadPage.sortOrder = "smallest"
+                            } else if (downloadPage.sortOrder === "smallest") {
+                                downloadPage.sortOrder = "name"
+                            } else {
+                                downloadPage.sortOrder = "default"
+                            }
+                            downloadPage.populateModelsFromCatalog()
+                        }
                     }
                 }
             }
