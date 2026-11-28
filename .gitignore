@@ -1,12 +1,19 @@
-# Clickable build directories
+# Clickable build directories and packages
 /build/
 /.clickable/
+*.click
 
-# Python compiled files
+# Python compiled files and test caches
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
+.pytest_cache/
+
+# Local SQLite test databases
+*.db
+*.db-wal
+*.db-shm
 
 # Python virtual environments
 .venv/
@@ -17,8 +24,10 @@ env/
 CMakeLists.txt.user
 *.user
 
-# Translation templates
+# Translation templates and compiled catalogs
 *.pot
+*.mo
+*.gmo
 
 # System / IDE config files
 .DS_Store
