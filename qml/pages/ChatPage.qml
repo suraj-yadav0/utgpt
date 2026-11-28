@@ -218,6 +218,44 @@ Page {
         }
     }
 
+    function splitThinking(rawText) {
+        var text = String(rawText || "")
+        var openIdx = text.search(/<think>/i)
+        if (openIdx >= 0) {
+            var afterOpen = text.substring(openIdx + 7)
+            var closeIdx = afterOpen.search(/<\/think>/i)
+            if (closeIdx >= 0) {
+                return {
+                    hasThinking: true,
+                    isThinkingOnly: false,
+                    thinking: afterOpen.substring(0, closeIdx).trim(),
+                    answer: (text.substring(0, openIdx) + afterOpen.substring(closeIdx + 8)).trim()
+                }
+            }
+            return {
+                hasThinking: true,
+                isThinkingOnly: true,
+                thinking: afterOpen.trim(),
+                answer: text.substring(0, openIdx).trim()
+            }
+        }
+        var legacyMarker = "*Thinking Process:*"
+        var legacyIdx = text.indexOf(legacyMarker)
+        if (legacyIdx >= 0) {
+            var afterLegacy = text.substring(legacyIdx + legacyMarker.length)
+            var sepIdx = afterLegacy.indexOf("\n\n---\n\n")
+            if (sepIdx >= 0) {
+                return {
+                    hasThinking: true,
+                    isThinkingOnly: false,
+                    thinking: afterLegacy.substring(0, sepIdx).trim(),
+                    answer: afterLegacy.substring(sepIdx + 7).trim()
+                }
+            }
+        }
+        return { hasThinking: false, isThinkingOnly: false, thinking: "", answer: text }
+    }
+
     function appendAssistantText(chunk) {
         if (messageModel.count === 0) {
             return
@@ -231,13 +269,7 @@ Page {
             currentText = ""
         }
 
-        var text = chunk
-        if (text.indexOf("<think>") >= 0 || text.indexOf("</think>") >= 0) {
-            text = text.replace(/<think>\s*/gi, "*Thinking Process:*\n\n")
-                       .replace(/\s*<\/think>\s*/gi, "\n\n---\n\n")
-        }
-
-        messageModel.setProperty(lastIndex, "text", currentText + text)
+        messageModel.setProperty(lastIndex, "text", currentText + chunk)
         scrollToBottom()
     }
 
@@ -265,9 +297,7 @@ Page {
             var itemText = messageModel.get(lastIndex).text
             if (itemText !== "..." && !itemText.startsWith("Thinking") && !itemText.startsWith(i18n.tr("Thinking")) &&
                 itemText !== stoppedText && itemText !== "Generation stopped by user.") {
-                var cleanedText = itemText.replace(/<think>\s*/gi, "*Thinking Process:*\n\n")
-                                         .replace(/\s*<\/think>\s*/gi, "\n\n---\n\n")
-                                         .replace(/<\|im_end\|>/gi, "")
+                var cleanedText = itemText.replace(/<\|im_end\|>/gi, "")
                                          .replace(/<\/im_end>/gi, "")
                                          .replace(/<\|im_start\|>/gi, "")
                                          .replace(/<end_of_turn>/gi, "")
@@ -761,10 +791,56 @@ Page {
                                 }
                             }
 
+                            property bool showThinking: false
+                            property var parsedMsg: model.role === "assistant" ? chatPage.splitThinking(model.text) : ({ hasThinking: false, isThinkingOnly: false, thinking: "", answer: model.text })
+
+                            Rectangle {
+                                visible: model.role === "assistant" && parent.parsedMsg.hasThinking
+                                width: Math.min(thinkingBtnRow.implicitWidth + units.gu(1.8), parent.width)
+                                height: visible ? units.gu(3.0) : 0
+                                radius: units.gu(0.8)
+                                color: root.isDark ? "#2A2A2A" : "#E2E8F0"
+
+                                RowLayout {
+                                    id: thinkingBtnRow
+                                    anchors.centerIn: parent
+                                    spacing: units.gu(0.5)
+
+                                    Label {
+                                        text: {
+                                            var p = messageText.parent.parsedMsg
+                                            if (p.isThinkingOnly && !messageText.parent.showThinking) {
+                                                return i18n.tr("Thinking... (tap to view)")
+                                            }
+                                            return messageText.parent.showThinking ? i18n.tr("Hide Thinking") : i18n.tr("Show Thinking")
+                                        }
+                                        fontSize: "x-small"
+                                        font.bold: true
+                                        color: root.secondaryTextColor
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: messageText.parent.showThinking = !messageText.parent.showThinking
+                                }
+                            }
+
+                            Label {
+                                id: thinkingText
+                                width: parent.width
+                                text: parent.parsedMsg.thinking
+                                wrapMode: Text.Wrap
+                                fontSize: "small"
+                                font.italic: true
+                                color: root.secondaryTextColor
+                                visible: model.role === "assistant" && parent.parsedMsg.hasThinking && parent.showThinking && text.length > 0
+                            }
+
                             Label {
                                 id: messageText
                                 width: parent.width
-                                text: model.text
+                                text: model.role === "assistant" ? (parent.parsedMsg.answer || (parent.parsedMsg.isThinkingOnly ? "" : model.text)) : model.text
                                 wrapMode: Text.Wrap
                                 textFormat: model.role === "assistant" ? (typeof Text.MarkdownText !== "undefined" ? Text.MarkdownText : Text.PlainText) : Text.PlainText
                                 color: model.role === "user" ? "#FFFFFF" : root.assistantBubbleTextColor
