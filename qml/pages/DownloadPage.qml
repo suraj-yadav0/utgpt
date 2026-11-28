@@ -294,83 +294,135 @@ Page {
         z: -1
     }
 
+    property int activeSourceTab: 0
+
     ColumnLayout {
         anchors.top: downloadHeader.bottom
         anchors.bottom: parent.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.topMargin: units.gu(1.5)
-        spacing: units.gu(1.5)
+        spacing: units.gu(1.2)
 
-        // Import Local GGUF Card
+        // Segmented Source Switcher: Catalog | HF & URL | Local Import
         Rectangle {
-            id: importLocalCard
             Layout.fillWidth: true
             Layout.leftMargin: units.gu(1.5)
             Layout.rightMargin: units.gu(1.5)
-            Layout.preferredHeight: units.gu(12.5)
+            Layout.preferredHeight: units.gu(5)
+            color: root.cardColor
+            border.color: root.cardBorderColor
+            border.width: 1
+            radius: units.gu(1.2)
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.margins: units.gu(0.4)
+                spacing: units.gu(0.4)
+
+                Repeater {
+                    model: [
+                        i18n.tr("Catalog"),
+                        i18n.tr("HF & URL"),
+                        i18n.tr("Import")
+                    ]
+                    delegate: Rectangle {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        radius: units.gu(0.9)
+                        color: downloadPage.activeSourceTab === index ? root.themeColor : "transparent"
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: modelData
+                            font.bold: downloadPage.activeSourceTab === index
+                            fontSize: "small"
+                            color: downloadPage.activeSourceTab === index ? "white" : root.bodyTextColor
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: downloadPage.activeSourceTab = index
+                        }
+                    }
+                }
+            }
+        }
+
+        // TAB 2: Import Local GGUF
+        Rectangle {
+            id: importLocalCard
+            visible: downloadPage.activeSourceTab === 2
+            Layout.fillWidth: true
+            Layout.leftMargin: units.gu(1.5)
+            Layout.rightMargin: units.gu(1.5)
+            Layout.preferredHeight: importLocalCol.implicitHeight + units.gu(3)
             color: root.isDark ? "#1A1A1A" : "#F8FAFC"
             border.color: root.cardBorderColor
             border.width: 1
             radius: units.gu(1.5)
 
-            RowLayout {
+            ColumnLayout {
+                id: importLocalCol
                 anchors.fill: parent
-                anchors.leftMargin: units.gu(2)
-                anchors.rightMargin: units.gu(2)
-                spacing: units.gu(1.5)
+                anchors.margins: units.gu(2)
+                spacing: units.gu(1.2)
 
-                Icon {
-                    name: "document-open"
-                    width: units.gu(2.8)
-                    height: units.gu(2.8)
-                    color: root.themeTextColor
-                    Layout.alignment: Qt.AlignVCenter
-                }
-
-                ColumnLayout {
+                RowLayout {
                     Layout.fillWidth: true
-                    spacing: units.gu(0.5)
-                    Layout.alignment: Qt.AlignVCenter
+                    spacing: units.gu(1.5)
 
-                    Label {
-                        text: i18n.tr("Import Local Model")
-                        font.bold: true
-                        color: root.primaryTextColor
+                    Icon {
+                        name: "document-open"
+                        width: units.gu(3)
+                        height: units.gu(3)
+                        color: root.themeTextColor
+                        Layout.alignment: Qt.AlignVCenter
                     }
-                    Label {
-                        text: i18n.tr("Load a .gguf file from your Downloads folder")
-                        color: root.secondaryTextColor
-                        fontSize: "small"
-                        wrapMode: Text.Wrap
+
+                    ColumnLayout {
                         Layout.fillWidth: true
-                    }
-                    RowLayout {
-                        spacing: units.gu(0.5)
-                        Layout.fillWidth: true
-                        Icon {
-                            name: "info"
-                            width: units.gu(1.6)
-                            height: units.gu(1.6)
-                            color: "#D97706"
-                            Layout.alignment: Qt.AlignVCenter
+                        spacing: units.gu(0.4)
+
+                        Label {
+                            text: i18n.tr("Import Local Model")
+                            font.bold: true
+                            color: root.primaryTextColor
                         }
                         Label {
-                            text: i18n.tr("Use Instruct/Chat models. Avoid Base/autocompletion models.")
-                            color: "#D97706"
-                            fontSize: "x-small"
-                            font.bold: true
+                            text: i18n.tr("Copy a .gguf file from your Downloads or local storage into UTGPT.")
+                            color: root.secondaryTextColor
+                            fontSize: "small"
                             wrapMode: Text.Wrap
                             Layout.fillWidth: true
-                            Layout.alignment: Qt.AlignVCenter
                         }
+                    }
+                }
+
+                RowLayout {
+                    spacing: units.gu(0.5)
+                    Layout.fillWidth: true
+                    Icon {
+                        name: "info"
+                        width: units.gu(1.6)
+                        height: units.gu(1.6)
+                        color: "#D97706"
+                        Layout.alignment: Qt.AlignVCenter
+                    }
+                    Label {
+                        text: i18n.tr("Use Instruct/Chat models. Avoid Base/autocompletion models.")
+                        color: "#D97706"
+                        fontSize: "x-small"
+                        font.bold: true
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
                     }
                 }
 
                 Button {
-                    text: i18n.tr("Import GGUF")
+                    text: i18n.tr("Pick .gguf File")
                     color: root.themeColor
-                    Layout.alignment: Qt.AlignVCenter
+                    Layout.fillWidth: true
                     onClicked: {
                         if (pickerLoader.item) {
                             pickerLoader.item.open()
@@ -382,9 +434,140 @@ Page {
             }
         }
 
-        // Search Bar Card
+        Item {
+            visible: downloadPage.activeSourceTab === 2
+            Layout.fillHeight: true
+        }
+
+        // TAB 1: Custom Hugging Face Repo & Direct URL
+        Rectangle {
+            id: customSourceCard
+            visible: downloadPage.activeSourceTab === 1
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.leftMargin: units.gu(1.5)
+            Layout.rightMargin: units.gu(1.5)
+            Layout.bottomMargin: units.gu(1.5)
+            color: root.cardColor
+            border.color: root.cardBorderColor
+            border.width: 1
+            radius: units.gu(1.5)
+
+            property var hfFiles: []
+            property string statusMsg: i18n.tr("Enter a Hugging Face repo (e.g. bartowski/Qwen2.5-0.5B-Instruct-GGUF) or a direct https://.../*.gguf link.")
+
+            ColumnLayout {
+                id: customSourceCol
+                anchors.fill: parent
+                anchors.margins: units.gu(1.5)
+                spacing: units.gu(1.2)
+
+                Label {
+                    text: i18n.tr("Custom Hugging Face Repo or Direct .gguf URL")
+                    font.bold: true
+                    fontSize: "small"
+                    color: root.primaryTextColor
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: units.gu(1)
+
+                    TextField {
+                        id: customSourceInput
+                        Layout.fillWidth: true
+                        placeholderText: i18n.tr("owner/repo or https://.../model.gguf")
+                        hasClearButton: true
+                    }
+
+                    Button {
+                        text: i18n.tr("Fetch")
+                        color: root.themeColor
+                        onClicked: {
+                            var val = customSourceInput.text.trim()
+                            if (!val) return
+                            if (val.indexOf("https://") === 0 || val.indexOf("http://") === 0) {
+                                customSourceCard.hfFiles = []
+                                python.call("backend.download_model_from_url", [val, "", "custom-" + Date.now()], function(res) {
+                                    if (res && res.ok) {
+                                        customSourceCard.statusMsg = i18n.tr("Downloading %1...").arg(res.filename)
+                                        downloadPage.refreshDownloadedModels()
+                                    } else {
+                                        customSourceCard.statusMsg = (res && res.error) ? res.error : i18n.tr("Invalid URL")
+                                    }
+                                })
+                            } else {
+                                customSourceCard.statusMsg = i18n.tr("Searching Hugging Face...")
+                                python.call("backend.list_hf_gguf_files", [val], function(res) {
+                                    if (res && res.ok) {
+                                        customSourceCard.hfFiles = res.files || []
+                                        customSourceCard.statusMsg = i18n.tr("Found %1 .gguf file(s). Tap Download:").arg(customSourceCard.hfFiles.length)
+                                    } else {
+                                        customSourceCard.hfFiles = []
+                                        customSourceCard.statusMsg = (res && res.error) ? res.error : i18n.tr("Lookup failed")
+                                    }
+                                })
+                            }
+                        }
+                    }
+                }
+
+                Label {
+                    visible: customSourceCard.statusMsg !== ""
+                    text: customSourceCard.statusMsg
+                    color: root.secondaryTextColor
+                    fontSize: "x-small"
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+
+                ListView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    spacing: units.gu(0.8)
+                    model: customSourceCard.hfFiles
+                    delegate: Rectangle {
+                        width: ListView.view ? ListView.view.width : 0
+                        height: units.gu(5.5)
+                        color: root.isDark ? "#1A1A1A" : "#F8FAFC"
+                        border.color: root.cardBorderColor
+                        border.width: 1
+                        radius: units.gu(1)
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: units.gu(1.2)
+                            anchors.rightMargin: units.gu(1.2)
+                            spacing: units.gu(1)
+
+                            Label {
+                                text: modelData.filename
+                                color: root.primaryTextColor
+                                fontSize: "small"
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
+                            }
+
+                            Button {
+                                text: i18n.tr("Download")
+                                color: root.themeColor
+                                onClicked: {
+                                    python.call("backend.download_model", [modelData.filename, modelData.url, "hf-" + Date.now()], function() {
+                                        customSourceCard.statusMsg = i18n.tr("Downloading %1...").arg(modelData.filename)
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // TAB 0: Search Bar Card
         Rectangle {
             id: searchBarCard
+            visible: downloadPage.activeSourceTab === 0
             Layout.fillWidth: true
             Layout.leftMargin: units.gu(1.5)
             Layout.rightMargin: units.gu(1.5)
@@ -422,6 +605,7 @@ Page {
 
         StyledListView {
             id: modelsListView
+            visible: downloadPage.activeSourceTab === 0
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.leftMargin: units.gu(1.5)
@@ -432,8 +616,8 @@ Page {
 
             delegate: ListItem {
                 id: modelListItem
-                width: parent.width
-                implicitHeight: cardLayout.implicitHeight + units.gu(4.0)
+                width: modelsListView.width
+                height: cardLayout.implicitHeight + units.gu(4.0)
                 highlightColor: "transparent"
                 divider.visible: index < modelsList.count - 1
 
