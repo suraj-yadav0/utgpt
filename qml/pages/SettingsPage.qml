@@ -86,7 +86,7 @@ Page {
     property bool batterySaver: false
     property int autoUnloadMinutes: 10
     property bool webSearchEnabled: false
-    property string webSearchMode: "auto"
+    property string webSearchMode: "off"
     property string freeStorage: i18n.tr("Checking storage...")
     property string backupStatusText: ""
     property var availableModels: root.availableModels
@@ -257,8 +257,7 @@ Page {
                         return settingsPage.themeMode === "light" ? i18n.tr("Light") :
                                (settingsPage.themeMode === "dark" ? i18n.tr("Dark") : i18n.tr("System"))
                     } else if (section === "websearch") {
-                        return settingsPage.webSearchMode === "on" ? i18n.tr("Always On") :
-                               (settingsPage.webSearchMode === "off" ? i18n.tr("Off") : i18n.tr("Auto"))
+                        return settingsPage.webSearchMode === "on" ? i18n.tr("On") : i18n.tr("Off")
                     } else if (section === "storage") {
                         return settingsPage.freeStorage
                     } else if (section === "releasenotes") {
@@ -1089,17 +1088,10 @@ Page {
                     StyledComboBox {
                         id: webSearchModeSelector
                         width: parent.width
-                        model: [i18n.tr("Auto (smart detection)"), i18n.tr("Always On"), i18n.tr("Off")]
-                        currentIndex: {
-                            if (settingsPage.webSearchMode === "on") return 1;
-                            if (settingsPage.webSearchMode === "off") return 2;
-                            return 0; // "auto"
-                        }
+                        model: [i18n.tr("On"), i18n.tr("Off")]
+                        currentIndex: settingsPage.webSearchMode === "on" ? 0 : 1
                         onActivated: {
                             if (currentIndex === 0) {
-                                settingsPage.webSearchMode = "auto"
-                                settingsPage.webSearchEnabled = true
-                            } else if (currentIndex === 1) {
                                 settingsPage.webSearchMode = "on"
                                 settingsPage.webSearchEnabled = true
                             } else {
@@ -1110,7 +1102,7 @@ Page {
                     }
 
                     Label {
-                        text: i18n.tr("Auto mode intelligently detects queries that need real-time data (e.g. current events, weather, latest news) and queries DuckDuckGo only when necessary, saving battery and time.")
+                        text: i18n.tr("When enabled, queries DuckDuckGo, Wikipedia, or pasted URLs before generating a reply. Keep Off for fully offline chat.")
                         color: root.tertiaryTextColor
                         fontSize: "x-small"
                         wrapMode: Text.Wrap

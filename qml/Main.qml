@@ -62,8 +62,8 @@ MainView {
         property string flashAttn: "auto"
         property string kvCache: "f16"
         property string themeMode: "system"
-        property bool webSearchEnabled: true
-        property string webSearchMode: "auto"
+        property bool webSearchEnabled: false
+        property string webSearchMode: "off"
         property bool mirageVisionEnabled: true
         property bool batterySaver: false
         property int autoUnloadMinutes: 10

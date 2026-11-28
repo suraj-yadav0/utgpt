@@ -49,8 +49,8 @@ Page {
     property string kvCache: "f16"
     property bool batterySaver: false
     property int autoUnloadMinutes: 10
-    property bool webSearchEnabled: true
-    property string webSearchMode: "auto"
+    property bool webSearchEnabled: false
+    property string webSearchMode: "off"
     property bool mirageVisionEnabled: true
     property bool webSearchActive: false
     property string webSearchStatusText: i18n.tr("Searching the web for latest info...")
@@ -100,7 +100,7 @@ Page {
         if (!webSearchEnabled && webSearchMode !== "off") {
             webSearchMode = "off"
         } else if (webSearchEnabled && webSearchMode === "off") {
-            webSearchMode = "auto"
+            webSearchMode = "on"
         }
     }
     onWebSearchModeChanged: {
@@ -590,12 +590,8 @@ Page {
                         width: units.gu(9.2)
                         height: units.gu(3.6)
                         radius: units.gu(1)
-                        color: {
-                            if (chatPage.webSearchMode === "on") return root.isDark ? "#1E2D2A" : "#E6FFFA"
-                            if (chatPage.webSearchMode === "auto") return root.isDark ? "#233330" : "#EDFAF7"
-                            return root.isDark ? "#2D2D2D" : "#EDF2F7"
-                        }
-                        border.color: chatPage.webSearchMode === "off" ? root.cardBorderColor : "#319795"
+                        color: chatPage.webSearchMode === "on" ? (root.isDark ? "#1E2D2A" : "#E6FFFA") : (root.isDark ? "#2D2D2D" : "#EDF2F7")
+                        border.color: chatPage.webSearchMode === "on" ? "#319795" : root.cardBorderColor
                         border.width: 1
                         Layout.alignment: Qt.AlignVCenter
 
@@ -607,31 +603,21 @@ Page {
                                 name: "stock_website"
                                 width: units.gu(1.6)
                                 height: units.gu(1.6)
-                                color: chatPage.webSearchMode === "off" ? root.secondaryTextColor : "#319795"
+                                color: chatPage.webSearchMode === "on" ? "#319795" : root.secondaryTextColor
                             }
 
                             Label {
-                                text: {
-                                    if (chatPage.webSearchMode === "on") return i18n.tr("Web On")
-                                    if (chatPage.webSearchMode === "auto") return i18n.tr("Web Auto")
-                                    return i18n.tr("Web Off")
-                                }
+                                text: chatPage.webSearchMode === "on" ? i18n.tr("Web On") : i18n.tr("Web Off")
                                 fontSize: "x-small"
                                 font.bold: true
-                                color: chatPage.webSearchMode === "off" ? root.secondaryTextColor : "#319795"
+                                color: chatPage.webSearchMode === "on" ? "#319795" : root.secondaryTextColor
                             }
                         }
 
                         MouseArea {
                             anchors.fill: parent
                             onClicked: {
-                                if (chatPage.webSearchMode === "auto") {
-                                    chatPage.webSearchMode = "on"
-                                } else if (chatPage.webSearchMode === "on") {
-                                    chatPage.webSearchMode = "off"
-                                } else {
-                                    chatPage.webSearchMode = "auto"
-                                }
+                                chatPage.webSearchMode = (chatPage.webSearchMode === "on") ? "off" : "on"
                             }
                         }
                     }
