@@ -858,9 +858,20 @@ def get_model_compatibility(size_str, ram_gb):
         else:
             return "red"
 
+def _merge_default_catalog(items):
+    merged = [item.copy() for item in items if isinstance(item, dict)]
+    seen = {str(item.get("filename", "")).lower() for item in merged if item.get("filename")}
+    missing = [
+        item.copy()
+        for item in DEFAULT_CATALOG
+        if str(item.get("filename", "")).lower() not in seen
+    ]
+    return missing + merged
+
+
 def fetch_model_catalog():
     """
-    Returns the locally cached catalog or falls back to DEFAULT_CATALOG.
+    Returns the locally cached catalog merged with DEFAULT_CATALOG.
     Starts a background thread to fetch the latest catalog from GitHub.
     """
     ram_gb = get_total_ram_gb()
@@ -876,6 +887,8 @@ def fetch_model_catalog():
 
     if not isinstance(catalog_data, list) or len(catalog_data) == 0:
         catalog_data = [item.copy() for item in DEFAULT_CATALOG]
+    else:
+        catalog_data = _merge_default_catalog(catalog_data)
 
     # Process compatibility for the immediate return
     for item in catalog_data:
@@ -908,6 +921,7 @@ def _bg_fetch_catalog(ram_gb):
             if isinstance(data, list) and len(data) > 0:
                 required_keys = {"name", "filename", "url"}
                 if all(required_keys.issubset(item.keys()) for item in data):
+                    data = _merge_default_catalog(data)
                     for item in data:
                         size_str = item.get("size", "1.5 GB")
                         compat = get_model_compatibility(size_str, ram_gb)

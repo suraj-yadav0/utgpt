@@ -246,3 +246,25 @@ def test_user_role_context_stays_out_of_system_prompt():
     assert "Sunny 22C" in prompt
 
 
+def test_fetch_model_catalog_merges_bundled_models_over_stale_cache(tmp_path, monkeypatch):
+    cache_file = tmp_path / "catalog.json"
+    cache_file.write_text(json.dumps([
+        {
+            "name": "OldModel",
+            "filename": "old-model.gguf",
+            "size": "~500 MB",
+            "url": "https://example.com/old-model.gguf",
+        }
+    ]), encoding="utf-8")
+
+    monkeypatch.setattr(backend, "MODELS_DIR", str(tmp_path))
+    with patch.object(backend.threading, "Thread") as mock_thread:
+        mock_thread.return_value = MagicMock()
+        catalog = backend.fetch_model_catalog()
+
+    filenames = {item["filename"] for item in catalog}
+    assert "old-model.gguf" in filenames
+    assert "Qwen3-0.6B-Q4_K_M.gguf" in filenames
+
+
+
