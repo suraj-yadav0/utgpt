@@ -9,6 +9,7 @@ import json
 import time
 import tempfile
 import sqlite3
+import io
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -577,6 +578,39 @@ class TestRunInferenceWithImage(unittest.TestCase):
         self.assertIsNotNone(lib)
         self.assertTrue(os.path.exists(lib))
         self.assertIn("libcactus.so", lib)
+
+    def test_bundled_pillow_assets_present(self):
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        assets_cactus = os.path.join(root_dir, "assets", "cactus")
+        for arch, expected_machine in [("x86_64", 62), ("aarch64", 183)]:
+            arch_dir = os.path.join(assets_cactus, arch)
+            pil_dir = os.path.join(arch_dir, "PIL")
+            libs_dir = os.path.join(arch_dir, "pillow.libs")
+            self.assertTrue(os.path.isdir(pil_dir), f"Missing PIL dir for {arch}")
+            self.assertTrue(os.path.isdir(libs_dir), f"Missing pillow.libs for {arch}")
+            self.assertTrue(os.path.isfile(os.path.join(pil_dir, "__init__.py")), f"Missing __init__.py for {arch}")
+
+            so_files = [f for f in os.listdir(pil_dir) if f.startswith("_imaging") and f.endswith(".so")]
+            self.assertTrue(len(so_files) >= 1, f"No _imaging .so found in {pil_dir}")
+
+            imaging_core = os.path.join(pil_dir, f"_imaging.cpython-312-{arch}-linux-gnu.so")
+            self.assertTrue(os.path.isfile(imaging_core), f"Missing core {imaging_core}")
+            with open(imaging_core, "rb") as f:
+                header = f.read(20)
+                self.assertEqual(header[:4], b"\x7fELF", f"Not an ELF binary: {imaging_core}")
+                import struct
+                machine = struct.unpack("<H", header[18:20])[0]
+                self.assertEqual(machine, expected_machine, f"Machine type mismatch for {arch}")
+
+    def test_mirage_describe_exception_fallback(self):
+        mock_mirage = MagicMock()
+        mock_mirage.describe.side_effect = RuntimeError("Engine execution failed")
+        mirage_vision.set_mirage_instance(mock_mirage)
+        with patch("sys.stderr", new_callable=io.StringIO):
+            result = mirage_vision.describe_image(self.img_file)
+        self.assertIsInstance(result, dict)
+        self.assertIn("scene", result)
+        self.assertIn("description", result["scene"])
 
 
 if __name__ == "__main__":

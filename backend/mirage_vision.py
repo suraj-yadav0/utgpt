@@ -21,6 +21,27 @@ backend_dir = os.path.dirname(os.path.abspath(__file__))
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
+
+def _setup_bundled_dependencies():
+    try:
+        from PIL import Image
+        return
+    except ImportError:
+        pass
+    machine = platform.machine().lower()
+    arch = "aarch64" if ("aarch64" in machine or "arm64" in machine) else "x86_64"
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "cactus", arch),
+        f"/opt/click.ubuntu.com/utgpt.surajyadav/current/assets/cactus/{arch}",
+    ]
+    for c in candidates:
+        if os.path.isdir(c) and os.path.isdir(os.path.join(c, "PIL")) and c not in sys.path:
+            sys.path.insert(0, c)
+            break
+
+
+_setup_bundled_dependencies()
+
 try:
     from PIL import Image, ImageStat
 except ImportError:
@@ -768,8 +789,9 @@ def describe_image(image_path):
                 return result.to_dict()
             elif hasattr(result, "__dict__"):
                 return vars(result)
-        except Exception:
-            pass
+        except Exception as e:
+            sys.stderr.write(f"UTGPT_LOG [ERROR]: Mirage describe failed: {e}\n")
+            sys.stderr.flush()
 
     return _generate_fallback_perception(image_path)
 

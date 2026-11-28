@@ -1,9 +1,9 @@
 """The shared Cactus engine and its C ABI."""
 import ctypes
 import os
-import warnings
-from functools import wraps
+import platform
 import threading
+from functools import wraps
 
 lock = threading.RLock()
 
@@ -18,20 +18,10 @@ def synchronized(function):
 
 def bind(lib):
     text, integer = ctypes.c_char_p, ctypes.c_int
-    samples = ctypes.POINTER(ctypes.c_float)
     signatures = {
         "load": ([text, ctypes.c_uint64], integer),
         "models": ([], integer),
         "last_error": ([], text),
-        "init": ([text, text, text], integer),
-        "complete": ([text, samples, integer, integer, text, integer], integer),
-        "set_audio": ([text, text, integer], None),
-        "set_threads": ([integer], None),
-        "reset": ([], None),
-        "embed": ([text, samples, integer, samples, integer], integer),
-        "transcribe": ([samples, integer, text, text, integer, text, integer], integer),
-        "stream_transcribe_process": ([samples, integer, text, text, text, integer], integer),
-        "stream_transcribe_stop": ([text, integer], integer),
         "describe": ([text, integer, integer, text, text, text, text, integer], integer),
     }
     for name, (arguments, result) in signatures.items():
@@ -43,81 +33,29 @@ def bind(lib):
     return lib
 
 
-def _library_path(generation=3):
-    from . import fetch
-    fetch._engine(generation)
+def _library_path():
     override = os.environ.get("CACTUS_LIB_PATH")
-    if override:
+    if override and os.path.isfile(override):
         return override
-    local = os.path.join(os.path.dirname(os.path.dirname(__file__)), fetch.lib_name())
-    if os.path.isfile(local):
-        return local
-    return fetch.fetch_library(dest_dir=fetch.engine_cache_dir())
+    machine = platform.machine().lower()
+    arch = "aarch64" if ("aarch64" in machine or "arm64" in machine) else "x86_64"
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "assets", "cactus", arch, "libcactus.so"),
+        f"/opt/click.ubuntu.com/utgpt.surajyadav/current/assets/cactus/{arch}/libcactus.so",
+        os.path.expanduser("~/.cache/cactus/engine/4.1.4/f4ab2741203a282c6e7b89983de2b5e5b2e805a8/libcactus.so"),
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    raise RuntimeError("libcactus.so not found; set CACTUS_LIB_PATH")
 
 
-def _base_weights_path(generation=3):
-    from . import fetch
-    return fetch.fetch_weights(generation)
-
-
-_lib_handles = {}
-_active = {}
-_loaded_base = {}
-_threads = 0
-
-
-@synchronized
-def set_threads(threads):
-    global _threads
-    if isinstance(threads, bool) or not isinstance(threads, int) or threads < 0:
-        raise ValueError("threads must be a whole number, or 0 for the automatic count")
-    _threads = threads
-    if 3 in _lib_handles:
-        _lib_handles[3].cactus_set_threads(threads)
-
-
-def _load_base(lib, generation):
-    if _loaded_base.get(generation):
-        return
-    path = _base_weights_path(generation)
-    with open(path, "rb") as handle:
-        data = handle.read()
-    if lib.cactus_load(data, len(data)) < 0:
-        raise RuntimeError(f"cactus_load failed for {path}")
-    _loaded_base[generation] = path
-    _active.pop(generation, None)
-
-
-def _load_cdll(generation):
-    """Load the engine, retrying with the other libc build if the first is wrong.
-
-    A musl system that reports itself as glibc (or the reverse) otherwise fails
-    at load with a missing symbol such as strtoll_l.
-    """
-    path = _library_path(generation)
-    try:
-        return ctypes.CDLL(path)
-    except OSError as first:
-        from . import fetch
-
-        other = fetch.other_libc_tag()
-        if other is None:
-            raise
-        try:
-            alt = fetch.fetch_library(dest_dir=os.path.dirname(path) or ".",
-                                      tag=other, generation=generation)
-            handle = ctypes.CDLL(alt)
-        except Exception:
-            raise first from None
-        warnings.warn(f"the {fetch._platform_tag()} engine did not load ({first}); "
-                      f"using the {other} build instead", stacklevel=3)
-        return handle
+_lib_handle = None
 
 
 def _lib(generation=3):
-    from . import fetch
-    fetch._engine(generation)
-    if 3 not in _lib_handles:
-        _lib_handles[3] = bind(_load_cdll(3))
-        _lib_handles[3].cactus_set_threads(_threads)
-    return _lib_handles[3]
+    global _lib_handle
+    if _lib_handle is None:
+        path = _library_path()
+        _lib_handle = bind(ctypes.CDLL(path))
+    return _lib_handle

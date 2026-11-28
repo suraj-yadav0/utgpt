@@ -7,8 +7,12 @@ import json
 import os
 
 from .runtime import synchronized
-from . import fetch
-from .audio import _options
+
+
+def _options(language, keywords):
+    if keywords is not None and not isinstance(keywords, str):
+        keywords = "\n".join(keywords)
+    return language.encode("utf-8") if language else None, keywords.encode("utf-8") if keywords else None
 
 _loaded = None
 
@@ -32,8 +36,22 @@ def _image(image, width=None, height=None):
         return image.tobytes(), int(width), int(height)
     try:
         from PIL import Image, ImageOps
-    except ImportError as exc:
-        raise ImportError('image files require Pillow: pip install -U cactus-compute') from exc
+    except ImportError:
+        import platform, sys
+        machine = platform.machine().lower()
+        arch = "aarch64" if ("aarch64" in machine or "arm64" in machine) else "x86_64"
+        candidates = [
+            os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "assets", "cactus", arch),
+            f"/opt/click.ubuntu.com/utgpt.surajyadav/current/assets/cactus/{arch}",
+        ]
+        for c in candidates:
+            if os.path.isdir(c) and os.path.isdir(os.path.join(c, "PIL")) and c not in sys.path:
+                sys.path.insert(0, c)
+                break
+        try:
+            from PIL import Image, ImageOps
+        except ImportError as exc:
+            raise ImportError('image files require Pillow: pip install -U cactus-compute') from exc
     if isinstance(image, Image.Image):
         rgb = ImageOps.exif_transpose(image).convert("RGB")
     else:
@@ -53,7 +71,14 @@ class Mirage:
     """
 
     def __init__(self, weights=None, buffer_size=16 * 1024 * 1024):
-        self.weights = os.fspath(weights) if weights is not None else fetch.fetch_weights(fetch.MIRAGE)
+        if weights is not None:
+            self.weights = os.fspath(weights)
+        else:
+            default_path = os.path.expanduser("~/.local/share/utgpt.surajyadav/models/mirage/mirage.cact")
+            if os.path.isfile(default_path):
+                self.weights = default_path
+            else:
+                raise ValueError("Model weights path required for Mirage")
         if buffer_size <= 0:
             raise ValueError("buffer_size must be positive")
         self._buffer = ctypes.create_string_buffer(buffer_size)
