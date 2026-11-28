@@ -64,6 +64,9 @@ MainView {
         property string themeMode: "system"
         property bool webSearchEnabled: true
         property string webSearchMode: "auto"
+        property bool mirageVisionEnabled: true
+        property bool batterySaver: false
+        property int autoUnloadMinutes: 10
         property string lastSeenVersion: ""
     }
 
@@ -83,6 +86,9 @@ MainView {
     property alias themeMode: appSettings.themeMode
     property alias webSearchEnabled: appSettings.webSearchEnabled
     property alias webSearchMode: appSettings.webSearchMode
+    property alias mirageVisionEnabled: appSettings.mirageVisionEnabled
+    property alias batterySaver: appSettings.batterySaver
+    property alias autoUnloadMinutes: appSettings.autoUnloadMinutes
     property string systemThemeName: ""
     property bool sidebarOpen: false
     property var modelCatalog: []
@@ -381,10 +387,14 @@ MainView {
                 ctxSize: root.ctxSize
                 flashAttn: root.flashAttn
                 kvCache: root.kvCache
+                batterySaver: root.batterySaver
+                autoUnloadMinutes: root.autoUnloadMinutes
                 webSearchEnabled: root.webSearchEnabled
                 webSearchMode: root.webSearchMode
+                mirageVisionEnabled: root.mirageVisionEnabled
                 onWebSearchEnabledChanged: root.webSearchEnabled = webSearchEnabled
                 onWebSearchModeChanged: root.webSearchMode = webSearchMode
+                onMirageVisionEnabledChanged: root.mirageVisionEnabled = mirageVisionEnabled
                 onToggleSidebar: root.sidebarOpen = !root.sidebarOpen
             }
 
@@ -410,9 +420,12 @@ MainView {
                 ctxSize: root.ctxSize
                 flashAttn: root.flashAttn
                 kvCache: root.kvCache
+                batterySaver: root.batterySaver
+                autoUnloadMinutes: root.autoUnloadMinutes
                 themeMode: root.themeMode
                 webSearchEnabled: root.webSearchEnabled
                 webSearchMode: root.webSearchMode
+                mirageVisionEnabled: root.mirageVisionEnabled
                 onSelectedModelChanged: root.selectedModel = selectedModel
                 onTemperatureChanged: root.temperature = temperature
                 onMaxTokensChanged: root.maxTokens = maxTokens
@@ -423,6 +436,7 @@ MainView {
                 onThemeModeChanged: root.themeMode = themeMode
                 onWebSearchEnabledChanged: root.webSearchEnabled = webSearchEnabled
                 onWebSearchModeChanged: root.webSearchMode = webSearchMode
+                onMirageVisionEnabledChanged: root.mirageVisionEnabled = mirageVisionEnabled
                 onClearChat: chatPage.clearHistory()
                 onToggleSidebar: root.sidebarOpen = !root.sidebarOpen
                 onShowReleaseNotes: root.showReleaseNotes()
@@ -576,6 +590,26 @@ MainView {
                                 iconName: "delete"
                                 text: i18n.tr("Delete")
                                 onTriggered: root.deleteSession(modelData.id)
+                            }
+                        ]
+                    }
+
+                    trailingActions: ListItemActions {
+                        actions: [
+                            Action {
+                                iconName: "share"
+                                text: i18n.tr("Export")
+                                onTriggered: {
+                                    python.call("backend.export_session", [modelData.id, "markdown"], function(res) {
+                                        if (res && res.ok && res.content) {
+                                            Clipboard.push(res.content)
+                                            root.showNotification(
+                                                i18n.tr("Chat Exported"),
+                                                i18n.tr("Copied to clipboard and saved to:\n%1").arg(res.path)
+                                            )
+                                        }
+                                    })
+                                }
                             }
                         ]
                     }

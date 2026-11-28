@@ -1,7 +1,7 @@
 /*
  * DesktopFilePicker.qml
  *
- * Implements the standard desktop file dialog for development/testing environments.
+ * Implements standard desktop file dialog for development and testing environments.
  */
 
 import QtQuick 2.7
@@ -11,11 +11,17 @@ Item {
     id: pickerItem
     signal fileSelected(string fileUrl)
 
+    property string title: "Select Image"
+    property var nameFilters: [
+        "Image files (*.png *.jpg *.jpeg *.webp *.bmp)",
+        "All files (*)"
+    ]
+
     FileDialog {
         id: fileDialog
-        title: "Select GGUF Model File"
+        title: pickerItem.title
         folder: shortcuts.home
-        nameFilters: [ "GGUF files (*.gguf)" ]
+        nameFilters: pickerItem.nameFilters
         onAccepted: {
             pickerItem.fileSelected(fileDialog.fileUrl.toString())
         }
@@ -23,5 +29,16 @@ Item {
 
     function open() {
         fileDialog.open()
+    }
+
+    function openCamera() {
+        fileDialog.open()
+    }
+
+    function openGallery() {
+        fileDialog.open()
+    }
+
+    function finalizeTransfer() {
     }
 }

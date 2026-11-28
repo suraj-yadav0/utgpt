@@ -47,14 +47,54 @@ Page {
     property int ctxSize: 2048
     property string flashAttn: "auto"
     property string kvCache: "f16"
+    property bool batterySaver: false
+    property int autoUnloadMinutes: 10
     property bool webSearchEnabled: true
     property string webSearchMode: "auto"
+    property bool mirageVisionEnabled: true
     property bool webSearchActive: false
     property string webSearchStatusText: i18n.tr("Searching the web for latest info...")
     property var activeSources: []
     property bool isResponding: false
     property string pendingRequestId: ""
     property bool userStopped: false
+    property string attachedImagePath: ""
+
+    onBackendReadyChanged: {
+        if (backendReady) {
+            picturePickerLoader.source = root.isDesktop ? "../components/DesktopFilePicker.qml" : "../components/LomiriPicturePicker.qml"
+        }
+    }
+
+    Component.onCompleted: {
+        if (backendReady) {
+            picturePickerLoader.source = root.isDesktop ? "../components/DesktopFilePicker.qml" : "../components/LomiriPicturePicker.qml"
+        }
+    }
+
+    function openImagePicker() {
+        if (!picturePickerLoader.item) {
+            picturePickerLoader.source = root.isDesktop ? "../components/DesktopFilePicker.qml" : "../components/LomiriPicturePicker.qml"
+        }
+        if (picturePickerLoader.item) {
+            picturePickerLoader.item.open()
+        } else {
+            python.call("backend.open_desktop_image_picker", [], function(selectedPath) {
+                if (selectedPath) {
+                    python.call("backend.stage_image_attachment", [selectedPath], function(staged) {
+                        var path = staged || selectedPath
+                        if (path.indexOf("file://") === 0) {
+                            path = path.substring(7)
+                        }
+                        try {
+                            path = decodeURIComponent(path)
+                        } catch (e) {}
+                        chatPage.attachedImagePath = path
+                    })
+                }
+            })
+        }
+    }
 
     onWebSearchEnabledChanged: {
         if (!webSearchEnabled && webSearchMode !== "off") {
@@ -79,7 +119,12 @@ Page {
             messageModel.clear()
             if (result && result.length > 0) {
                 for (var i = 0; i < result.length; i++) {
-                    messageModel.append({ "role": result[i].role, "text": result[i].text, "sources": result[i].sources || "" })
+                    messageModel.append({
+                        "role": result[i].role,
+                        "text": result[i].text,
+                        "sources": result[i].sources || "",
+                        "imagePath": result[i].image_path || ""
+                    })
                 }
             }
             scrollToBottom()
@@ -99,7 +144,7 @@ Page {
             var item = messageModel.get(i)
             var txt = (item.text || "").trim()
             if (item.role === "user") {
-                history.push({ "role": "user", "content": txt })
+                history.push({ "role": "user", "content": txt, "image_path": item.imagePath || "" })
             } else if (item.role === "assistant" && txt && !txt.startsWith("Thinking") && !txt.startsWith(i18n.tr("Thinking")) && txt !== "...") {
                 history.push({ "role": "assistant", "content": txt })
             }
@@ -110,6 +155,7 @@ Page {
     function saveAssistantResponse(text) {
         if (!text) return
         var clean = text.trim()
+        clean = clean.replace(/\n*llama_completion:[^\n]*/g, "").replace(/\n*.*saving final output to session file[^\n]*/g, "").trim()
         if (clean && !clean.startsWith("Thinking") && !clean.startsWith(i18n.tr("Thinking")) && clean !== "..." && clean !== "Generation stopped by user.") {
             var sourcesJson = (activeSources && activeSources.length > 0) ? JSON.stringify(activeSources) : ""
             if (arguments.length > 1 && arguments[1]) {
@@ -145,6 +191,7 @@ Page {
     function startNewChat() {
         messageModel.clear()
         composer.text = ""
+        attachedImagePath = ""
         isResponding = false
         pendingRequestId = ""
         webSearchActive = false
@@ -154,6 +201,7 @@ Page {
     function clearHistory() {
         messageModel.clear()
         composer.text = ""
+        attachedImagePath = ""
         isResponding = false
         pendingRequestId = ""
         webSearchActive = false
@@ -256,7 +304,7 @@ Page {
         if (messageModel.get(idx).role !== "user") return;
 
         if (!model) {
-            messageModel.append({ "role": "assistant", "text": i18n.tr("Select a model in Settings before chatting."), "sources": "" })
+            messageModel.append({ "role": "assistant", "text": i18n.tr("Select a model in Settings before chatting."), "sources": "", "imagePath": "" })
             scrollToBottom()
             return
         }
@@ -277,14 +325,14 @@ Page {
         // 4. Start response generation
         activeSources = []
         webSearchStatusText = i18n.tr("Searching the web for latest info...")
-        messageModel.append({ "role": "assistant", "text": "Thinking", "sources": "" })
+        messageModel.append({ "role": "assistant", "text": "Thinking", "sources": "", "imagePath": "" })
         isResponding = true
         pendingRequestId = "chat-" + Date.now()
         scrollToBottom()
 
         python.call(
             "backend.run_inference",
-            [model, history, temperature, maxTokens, threads, ctxSize, flashAttn, kvCache, webSearchMode, pendingRequestId, pendingRequestId, root.currentSessionId || ""],
+            [model, history, temperature, maxTokens, threads, ctxSize, flashAttn, kvCache, webSearchMode, pendingRequestId, pendingRequestId, root.currentSessionId || "", "", chatPage.mirageVisionEnabled, chatPage.batterySaver, chatPage.autoUnloadMinutes],
             function(result) {
                 if (result === false && isResponding) {
                     var lastIndex = messageModel.count - 1
@@ -298,39 +346,46 @@ Page {
 
     function sendMessage() {
         var trimmed = composer.text.trim()
-        if (!trimmed || isResponding) {
+        var currentImagePath = chatPage.attachedImagePath || ""
+        if ((!trimmed && !currentImagePath) || isResponding) {
             return
         }
 
         if (!model) {
-            messageModel.append({ "role": "assistant", "text": "Select a model in Settings before chatting.", "sources": "" })
+            messageModel.append({ "role": "assistant", "text": "Select a model in Settings before chatting.", "sources": "", "imagePath": "" })
             composer.text = ""
             scrollToBottom()
             return
         }
 
+        var messageText = trimmed
+        if (!messageText && currentImagePath) {
+            messageText = i18n.tr("Describe this image")
+        }
+
         // Build history array of previous messages to pass as context
         var history = buildHistoryContext()
-        history.push({ "role": "user", "content": trimmed })
+        history.push({ "role": "user", "content": messageText, "image_path": currentImagePath })
 
         activeSources = []
         webSearchStatusText = i18n.tr("Searching the web for latest info...")
-        messageModel.append({ "role": "user", "text": trimmed, "sources": "" })
-        messageModel.append({ "role": "assistant", "text": "Thinking", "sources": "" })
+        messageModel.append({ "role": "user", "text": messageText, "sources": "", "imagePath": currentImagePath })
+        messageModel.append({ "role": "assistant", "text": "Thinking", "sources": "", "imagePath": "" })
         composer.text = ""
+        chatPage.attachedImagePath = ""
         isResponding = true
         pendingRequestId = "chat-" + Date.now()
         scrollToBottom()
 
         // Save user message to database, ensuring session ID exists for prompt caching
-        python.call("backend.add_chat_message", ["user", trimmed, root.currentSessionId || ""], function(newSessionId) {
+        python.call("backend.add_chat_message", ["user", messageText, root.currentSessionId || "", "", currentImagePath], function(newSessionId) {
             if (newSessionId && root.currentSessionId !== newSessionId) {
                 root.currentSessionId = newSessionId
                 root.refreshSessions()
             }
             python.call(
                 "backend.run_inference",
-                [model, history, temperature, maxTokens, threads, ctxSize, flashAttn, kvCache, webSearchMode, pendingRequestId, pendingRequestId, root.currentSessionId || newSessionId || ""],
+                [model, history, temperature, maxTokens, threads, ctxSize, flashAttn, kvCache, webSearchMode, pendingRequestId, pendingRequestId, root.currentSessionId || newSessionId || "", currentImagePath, chatPage.mirageVisionEnabled, chatPage.batterySaver, chatPage.autoUnloadMinutes],
                 function(result) {
                     if (result === false && isResponding) {
                         var lastIndex = messageModel.count - 1
@@ -371,6 +426,13 @@ Page {
 
             if (data.event === "inference_token") {
                 chatPage.appendAssistantText(data.payload.text)
+            } else if (data.event === "visual_perception_status") {
+                if (data.payload.phase === "started") {
+                    chatPage.webSearchActive = true
+                    chatPage.webSearchStatusText = i18n.tr("Analyzing image...")
+                } else if (data.payload.phase === "finished") {
+                    chatPage.webSearchActive = false
+                }
             } else if (data.event === "web_search_status") {
                 if (data.payload.phase === "started") {
                     chatPage.webSearchActive = true
@@ -660,21 +722,68 @@ Page {
                     // Message bubble
                     Rectangle {
                         id: bubble
-                        width: Math.min(messageText.implicitWidth + units.gu(3.5), messageList.width * 0.76)
-                        height: messageText.implicitHeight + units.gu(2)
+                        property string messageImagePath: {
+                            if (typeof model !== "undefined" && typeof model.imagePath !== "undefined" && model.imagePath) {
+                                return model.imagePath
+                            }
+                            if (typeof imagePath !== "undefined" && imagePath) {
+                                return imagePath
+                            }
+                            return ""
+                        }
+                        property bool hasImage: messageImagePath.length > 0
+                        width: Math.min(Math.max(hasImage ? units.gu(22) : 0, messageText.implicitWidth + units.gu(3.5)), messageList.width * 0.76)
+                        height: bubbleContent.height + units.gu(2)
                         radius: units.gu(1.5)
                         color: model.role === "user" ? root.themeColor : root.assistantBubbleColor
                         border.color: model.role === "user" ? "transparent" : root.assistantBubbleBorderColor
                         border.width: model.role === "user" ? 0 : 1
 
-                        Label {
-                            id: messageText
-                            anchors.fill: parent
+                        Column {
+                            id: bubbleContent
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
                             anchors.margins: units.gu(1)
-                            text: model.text
-                            wrapMode: Text.Wrap
-                            textFormat: model.role === "assistant" ? (typeof Text.MarkdownText !== "undefined" ? Text.MarkdownText : Text.PlainText) : Text.PlainText
-                            color: model.role === "user" ? "#FFFFFF" : root.assistantBubbleTextColor
+                            spacing: units.gu(1)
+
+                            Rectangle {
+                                id: bubbleImageContainer
+                                visible: bubble.hasImage
+                                width: parent.width
+                                height: visible ? Math.min(units.gu(16), parent.width * 0.75) : 0
+                                radius: units.gu(1)
+                                clip: true
+                                color: root.isDark ? "#1A1A1A" : "#00000020"
+
+                                Image {
+                                    id: bubbleImage
+                                    anchors.fill: parent
+                                    source: bubble.hasImage ? ("file://" + bubble.messageImagePath.replace(/^file:\/\//, "")) : ""
+                                    fillMode: Image.PreserveAspectCrop
+                                    asynchronous: true
+                                    cache: true
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        if (bubble.messageImagePath) {
+                                            Qt.openUrlExternally("file://" + bubble.messageImagePath.replace(/^file:\/\//, ""))
+                                        }
+                                    }
+                                }
+                            }
+
+                            Label {
+                                id: messageText
+                                width: parent.width
+                                text: model.text
+                                wrapMode: Text.Wrap
+                                textFormat: model.role === "assistant" ? (typeof Text.MarkdownText !== "undefined" ? Text.MarkdownText : Text.PlainText) : Text.PlainText
+                                color: model.role === "user" ? "#FFFFFF" : root.assistantBubbleTextColor
+                                visible: text.length > 0
+                            }
                         }
                     }
 
@@ -881,11 +990,93 @@ Page {
             }
         }
 
+        // Attachment preview bar
+        Rectangle {
+            id: attachmentPreviewBar
+            Layout.fillWidth: true
+            Layout.preferredHeight: units.gu(6.5)
+            visible: chatPage.attachedImagePath.length > 0
+            color: root.cardColor
+            border.color: root.cardBorderColor
+            border.width: 1
+            radius: units.gu(1.2)
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: units.gu(1.2)
+                anchors.rightMargin: units.gu(1.2)
+                spacing: units.gu(1)
+
+                Rectangle {
+                    Layout.preferredWidth: units.gu(4.5)
+                    Layout.preferredHeight: units.gu(4.5)
+                    Layout.alignment: Qt.AlignVCenter
+                    radius: units.gu(0.8)
+                    clip: true
+                    color: root.isDark ? "#1A1A1A" : "#E2E8F0"
+
+                    Image {
+                        anchors.fill: parent
+                        source: chatPage.attachedImagePath ? ("file://" + chatPage.attachedImagePath.replace(/^file:\/\//, "")) : ""
+                        fillMode: Image.PreserveAspectCrop
+                        asynchronous: true
+                        cache: false
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignVCenter
+                    spacing: units.gu(0.2)
+
+                    Label {
+                        text: i18n.tr("Attached Image")
+                        color: root.primaryTextColor
+                        fontSize: "small"
+                        font.bold: true
+                    }
+
+                    Label {
+                        text: {
+                            if (!chatPage.attachedImagePath) return ""
+                            var p = chatPage.attachedImagePath
+                            var slash = p.lastIndexOf("/")
+                            return slash >= 0 ? p.substring(slash + 1) : p
+                        }
+                        color: root.secondaryTextColor
+                        fontSize: "x-small"
+                        elide: Text.ElideMiddle
+                        Layout.fillWidth: true
+                    }
+                }
+
+                Button {
+                    id: removeAttachmentBtn
+                    Layout.preferredWidth: units.gu(3.5)
+                    Layout.preferredHeight: units.gu(3.5)
+                    Layout.alignment: Qt.AlignVCenter
+                    color: "transparent"
+
+                    Icon {
+                        anchors.centerIn: parent
+                        name: "delete"
+                        width: units.gu(2)
+                        height: units.gu(2)
+                        color: root.secondaryTextColor
+                    }
+
+                    onClicked: {
+                        chatPage.attachedImagePath = ""
+                    }
+                }
+            }
+        }
+
         // Input card row
         Rectangle {
             id: inputCard
             Layout.fillWidth: true
-            Layout.preferredHeight: units.gu(7.5)
+            Layout.preferredHeight: Math.min(units.gu(14), Math.max(units.gu(7.5), composer.implicitHeight + units.gu(3)))
             color: root.cardColor
             border.color: root.cardBorderColor
             border.width: 1
@@ -897,14 +1088,61 @@ Page {
                 anchors.rightMargin: units.gu(1.5)
                 spacing: units.gu(1)
 
-                TextField {
-                    id: composer
-                    Layout.fillWidth: true
+                Button {
+                    id: attachButton
+                    Layout.preferredWidth: units.gu(4.5)
                     Layout.preferredHeight: units.gu(4.5)
                     Layout.alignment: Qt.AlignVCenter
+                    color: root.isDark ? "#2D2D2D" : "#E2E8F0"
+                    enabled: !chatPage.isResponding
+
+                    Icon {
+                        anchors.centerIn: parent
+                        name: "stock_image"
+                        width: units.gu(2.4)
+                        height: units.gu(2.4)
+                        color: attachButton.enabled ? root.primaryTextColor : root.secondaryTextColor
+                    }
+
+                    onClicked: {
+                        if (!chatPage.mirageVisionEnabled) {
+                            root.showNotification(
+                                i18n.tr("Visual Perception Disabled"),
+                                i18n.tr("Enable Visual Perception in Settings to attach images.")
+                            )
+                            return
+                        }
+                        python.call("backend.get_mirage_status", [], function(result) {
+                            if (!result || result.status !== "ready") {
+                                root.showNotification(
+                                    i18n.tr("Mirage Not Downloaded"),
+                                    i18n.tr("Please download the Mirage model (~22 MB) in Settings before attaching images.")
+                                )
+                                return
+                            }
+                            chatPage.openImagePicker()
+                        })
+                    }
+                }
+
+                TextArea {
+                    id: composer
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.topMargin: units.gu(1.2)
+                    Layout.bottomMargin: units.gu(1.2)
                     placeholderText: i18n.tr("Type a message...")
                     enabled: !chatPage.isResponding
-                    onAccepted: chatPage.sendMessage()
+                    autoSize: true
+                    maximumLineCount: 4
+                    Keys.onReturnPressed: function(event) {
+                        if (!(event.modifiers & Qt.ShiftModifier)) {
+                            event.accepted = true
+                            chatPage.sendMessage()
+                        } else {
+                            event.accepted = false
+                        }
+                    }
                 }
 
                 Button {
@@ -912,8 +1150,8 @@ Page {
                     Layout.preferredWidth: units.gu(4.5)
                     Layout.preferredHeight: units.gu(4.5)
                     Layout.alignment: Qt.AlignVCenter
-                    color: chatPage.isResponding ? "#C7162B" : ((!composer.text || composer.text.trim().length === 0) ? (root.isDark ? "#2D2D2D" : "#E2E8F0") : root.themeColor)
-                    enabled: chatPage.isResponding || (composer.text && composer.text.trim().length > 0)
+                    color: chatPage.isResponding ? "#C7162B" : (((!composer.text || composer.text.trim().length === 0) && chatPage.attachedImagePath.length === 0) ? (root.isDark ? "#2D2D2D" : "#E2E8F0") : root.themeColor)
+                    enabled: chatPage.isResponding || (composer.text && composer.text.trim().length > 0) || (chatPage.attachedImagePath.length > 0)
 
                     property real lastClickTime: 0
 
@@ -946,7 +1184,8 @@ Page {
     // Welcome placeholder View
     Column {
         id: welcomeView
-        anchors.centerIn: parent
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: Math.max(units.gu(16), Math.round((parent.height - height) / 2))
         width: parent.width - units.gu(6)
         spacing: units.gu(2)
         visible: messageModel.count === 0
@@ -1046,6 +1285,47 @@ Page {
                         chatPage.sendMessage()
                     }
                 }
+            }
+        }
+    }
+
+    Loader {
+        id: picturePickerLoader
+        anchors.fill: parent
+        z: 1000
+        onStatusChanged: {
+            if (status === Loader.Error) {
+                if (source.toString().indexOf("LomiriPicturePicker.qml") >= 0) {
+                    source = "../components/DesktopFilePicker.qml"
+                }
+            }
+        }
+        onLoaded: {
+            if (item) {
+                if (item.hasOwnProperty("title")) {
+                    item.title = i18n.tr("Select Image")
+                }
+                if (item.hasOwnProperty("nameFilters")) {
+                    item.nameFilters = [
+                        "Image files (*.png *.jpg *.jpeg *.webp *.bmp)",
+                        "All files (*)"
+                    ]
+                }
+                item.fileSelected.connect(function(fileUrl) {
+                    python.call("backend.stage_image_attachment", [fileUrl.toString()], function(stagedPath) {
+                        var finalPath = stagedPath || fileUrl.toString()
+                        if (finalPath.indexOf("file://") === 0) {
+                            finalPath = finalPath.substring(7)
+                        }
+                        try {
+                            finalPath = decodeURIComponent(finalPath)
+                        } catch (e) {}
+                        chatPage.attachedImagePath = finalPath
+                        if (item && typeof item.finalizeTransfer === "function") {
+                            item.finalizeTransfer()
+                        }
+                    })
+                })
             }
         }
     }

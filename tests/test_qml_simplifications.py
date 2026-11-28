@@ -111,6 +111,36 @@ class ChatPageSimplificationsTestCase(unittest.TestCase):
         self.assertIn('i18n.tr("Web On")', self.text)
         self.assertIn('i18n.tr("Web Off")', self.text)
 
+    def test_image_attachment_properties_and_components(self):
+        self.assertIn('property string attachedImagePath: ""', self.text)
+        self.assertIn("id: attachButton", self.text)
+        self.assertIn("id: attachmentPreviewBar", self.text)
+        self.assertIn("id: picturePickerLoader", self.text)
+        self.assertIn("id: bubbleImageContainer", self.text)
+        self.assertIn("imagePath", self.text)
+        self.assertIn("stage_image_attachment", self.text)
+        self.assertIn("messageImagePath", self.text)
+
+
+class ImagePickerComponentsTestCase(unittest.TestCase):
+    def test_lomiri_picture_picker_braces_and_content(self):
+        path = os.path.join(REPO_ROOT, "qml", "components", "LomiriPicturePicker.qml")
+        self.assertTrue(os.path.exists(path))
+        text = read(path)
+        self.assertTrue(assert_balanced_braces(text))
+        self.assertIn("ContentType.Pictures", text)
+        self.assertIn("signal fileSelected", text)
+        self.assertIn("function open()", text)
+        self.assertIn("function finalizeTransfer()", text)
+
+    def test_desktop_file_picker_braces_and_content(self):
+        path = os.path.join(REPO_ROOT, "qml", "components", "DesktopFilePicker.qml")
+        self.assertTrue(os.path.exists(path))
+        text = read(path)
+        self.assertTrue(assert_balanced_braces(text))
+        self.assertIn("signal fileSelected", text)
+        self.assertIn("function open()", text)
+
 
 class SettingsPageSimplificationsTestCase(unittest.TestCase):
     @classmethod
@@ -126,6 +156,15 @@ class SettingsPageSimplificationsTestCase(unittest.TestCase):
 
     def test_status_timer_polling_removed(self):
         self.assertNotIn("id: statusTimer", self.text)
+
+    def test_vision_perception_settings_and_events(self):
+        self.assertIn('data.event === "mirage_status"', self.text)
+        self.assertIn("property bool mirageVisionEnabled", self.text)
+        self.assertIn("property string mirageStatus", self.text)
+        self.assertIn("function refreshMirageStatus()", self.text)
+        self.assertIn('section: "vision"', self.text)
+        self.assertIn('backend.start_mirage_download', self.text)
+        self.assertIn('backend.delete_mirage_model', self.text)
 
 
 class DownloadPageSimplificationsTestCase(unittest.TestCase):

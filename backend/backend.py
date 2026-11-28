@@ -8,6 +8,7 @@
 import os
 import subprocess
 import threading
+import socket
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -24,8 +25,75 @@ import ctypes.util
 import json
 import shutil
 import re
+import ast
+import operator as op
+import datetime
 from contextlib import contextmanager
 from html.parser import HTMLParser
+
+def _setup_bundled_dependencies():
+    try:
+        from PIL import Image
+        return
+    except ImportError:
+        pass
+    machine = platform.machine().lower()
+    arch = "aarch64" if ("aarch64" in machine or "arm64" in machine) else "x86_64"
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "cactus", arch),
+        f"/opt/click.ubuntu.com/utgpt.surajyadav/current/assets/cactus/{arch}",
+    ]
+    for c in candidates:
+        if os.path.isdir(c) and os.path.isdir(os.path.join(c, "PIL")) and c not in sys.path:
+            sys.path.insert(0, c)
+            break
+
+_setup_bundled_dependencies()
+
+try:
+    from . import mirage_vision
+except (ImportError, ValueError):
+    try:
+        import mirage_vision
+    except ImportError:
+        mirage_vision = None
+
+
+def get_image_perception(image_path, vision_enabled=True):
+    if mirage_vision and vision_enabled:
+        return mirage_vision.get_image_perception(image_path, vision_enabled=vision_enabled)
+    return ""
+
+
+def format_visual_observation(perception_data):
+    if mirage_vision:
+        return mirage_vision.format_visual_observation(perception_data)
+    return ""
+
+
+def get_mirage_status():
+    if mirage_vision:
+        return mirage_vision.get_mirage_status()
+    return {
+        "status": "not_downloaded",
+        "progress": 0,
+        "error": "Mirage vision module unavailable",
+        "downloaded": False,
+        "size_mb": 0.0
+    }
+
+
+def start_mirage_download():
+    if mirage_vision:
+        return mirage_vision.start_mirage_download()
+    return False
+
+
+def delete_mirage_model():
+    if mirage_vision:
+        return mirage_vision.delete_mirage_model()
+    return False
+
 
 DEBUG_MODE = os.environ.get("UTGPT_DEBUG", "").lower() in ("1", "true", "yes")
 
@@ -109,6 +177,147 @@ WEB_SEARCH_CACHE = {}
 WEB_SEARCH_CACHE_TTL = 1800.0
 WEB_SEARCH_TIMEOUT = 3.5
 WEB_SEARCH_CACHE_LOCK = threading.Lock()
+
+
+def clean_search_query(query):
+    """
+    Distills conversational user queries into clean, keyword-focused search strings.
+    """
+    if not query:
+        return ""
+    q = query.strip()
+    patterns = [
+        r"^(please\s+)?(can|could|would)\s+you\s+(please\s+)?(tell\s+me(\s+about)?|check(\s+for)?|search(\s+the\s+web)?(\s+for)?|find(\s+out)?|look\s+up)\s+",
+        r"^(please\s+)?(tell\s+me(\s+about)?|search(\s+for|\s+the\s+web\s+for)?|look\s+up|find)\s+",
+        r"^(hey\s+|hi\s+|hello\s+)?(can\s+you\s+)?(what\s+is|what\s+are|who\s+is|where\s+is)\s+",
+    ]
+    for p in patterns:
+        q = re.sub(p, "", q, flags=re.IGNORECASE).strip()
+    q = re.sub(r"[?!.]+$", "", q).strip()
+    return q if len(q) >= 2 else query.strip()
+
+
+MATH_OPS = {
+    ast.Add: op.add,
+    ast.Sub: op.sub,
+    ast.Mult: op.mul,
+    ast.Div: op.truediv,
+    ast.FloorDiv: op.floordiv,
+    ast.Mod: op.mod,
+    ast.Pow: op.pow,
+    ast.USub: op.neg,
+    ast.UAdd: op.pos,
+}
+
+
+def _eval_math_ast(node):
+    if isinstance(node, ast.Expression):
+        return _eval_math_ast(node.body)
+    elif isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    elif isinstance(node, ast.BinOp):
+        if type(node.op) not in MATH_OPS:
+            raise ValueError("Unsupported operation")
+        left = _eval_math_ast(node.left)
+        right = _eval_math_ast(node.right)
+        if isinstance(node.op, ast.Pow) and (abs(right) > 100 or abs(left) > 10000):
+            raise ValueError("Exponent too large")
+        if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and right == 0:
+            raise ZeroDivisionError("Division by zero")
+        return MATH_OPS[type(node.op)](left, right)
+    elif isinstance(node, ast.UnaryOp):
+        if type(node.op) not in MATH_OPS:
+            raise ValueError("Unsupported operation")
+        return MATH_OPS[type(node.op)](_eval_math_ast(node.operand))
+    raise ValueError("Unsupported AST node")
+
+
+def evaluate_math_expression(query):
+    """
+    Safely calculates simple mathematical expressions locally without invoking LLM or network.
+    Returns structured card dict or None.
+    """
+    if not query:
+        return None
+    q = query.strip()
+    q_stripped = re.sub(
+        r'^(please\s+)?(can\s+you\s+)?(calculate|solve|evaluate|compute|what\s+is)\s+',
+        '', q, flags=re.IGNORECASE
+    ).strip()
+    q_stripped = re.sub(r'[\?!=]+$', '', q_stripped).strip()
+
+    expr = q_stripped.replace('^', '**').replace('×', '*').replace('÷', '/')
+    expr = re.sub(r'(\d)\s*[xX]\s*(\d)', r'\1 * \2', expr)
+
+    if not re.search(r'\d', expr) or not re.search(r'[\+\-\*\/\%]', expr):
+        return None
+    if not re.fullmatch(r'[\d\.\+\-\*\/\%\(\)\s]+', expr):
+        return None
+
+    try:
+        tree = ast.parse(expr, mode='eval')
+        val = _eval_math_ast(tree)
+        if isinstance(val, float) and val.is_integer():
+            val = int(val)
+        elif isinstance(val, float):
+            val = round(val, 6)
+        return {
+            "title": "Calculator Result",
+            "snippet": "{0} = {1}".format(q_stripped, val),
+            "url": "local://calculator"
+        }
+    except Exception:
+        return None
+
+
+def evaluate_datetime_query(query):
+    """
+    Answers system time, date, day of week, and year queries deterministically offline.
+    """
+    if not query:
+        return None
+    q = query.strip().lower()
+    q_clean = re.sub(r'[\?!.,]+$', '', q).strip()
+
+    time_match = re.search(
+        r'\b(current\s+time|what\s+time\s+is\s+it|what\s+is\s+the\s+time|time\s+right\s+now)\b',
+        q_clean
+    )
+    date_match = re.search(
+        r'\b(current\s+date|what\s+is\s+the\s+date|what\s+is\s+today\'?s?\s+date|today\'?s?\s+date|date\s+today|what\s+day\s+is\s+(it|today)|day\s+of\s+the\s+week)\b',
+        q_clean
+    )
+    year_match = re.search(
+        r'\b(current\s+year|what\s+year\s+is\s+(it|this))\b',
+        q_clean
+    )
+
+    if not (time_match or date_match or year_match):
+        return None
+
+    now = datetime.datetime.now()
+    if time_match and not date_match:
+        return {
+            "title": "Current Local Time",
+            "snippet": "The current local time is {0} ({1}).".format(
+                now.strftime("%I:%M %p").lstrip("0"), now.strftime("%H:%M:%S")
+            ),
+            "url": "local://time"
+        }
+    elif year_match and not date_match and not time_match:
+        return {
+            "title": "Current Year",
+            "snippet": "The current year is {0}.".format(now.year),
+            "url": "local://date"
+        }
+    else:
+        return {
+            "title": "Current Local Date and Time",
+            "snippet": "Today is {0}. The current local time is {1}.".format(
+                now.strftime("%A, %B %d, %Y"), now.strftime("%I:%M %p").lstrip("0")
+            ),
+            "url": "local://datetime"
+        }
 
 
 def extract_weather_location(query):
@@ -214,14 +423,218 @@ def fetch_weather(location, timeout=WEB_SEARCH_TIMEOUT):
         return None
 
 
-def search_web(query, num_results=3):
+def extract_knowledge_topic(query):
     """
-    Performs a privacy-focused DuckDuckGo Lite search using standard Python libraries,
-    returning structured web titles, snippets, and URLs.
-    Includes real-time weather integration when weather is queried.
+    Extracts conceptual or entity knowledge search subjects from a query if present.
+    """
+    if not query:
+        return None
+    q = query.strip()
+    q_clean = re.sub(r'[\?!.,]+$', '', q).strip()
 
-    Results are cached in memory (30 min TTL) so repeat questions answer instantly
-    instead of paying DNS + TLS + DuckDuckGo latency on every request.
+    if q_clean.lower().startswith('wiki:'):
+        return q_clean[5:].strip()
+
+    patterns = [
+        r'^(?:who|what|where)\s+(?:is|was|were|are)\s+(?:the\s+)?([a-zA-Z0-9\s\.\,\-\'\"]+?)$',
+        r'^(?:tell\s+me\s+about|explain|describe|define|meaning\s+of)\s+([a-zA-Z0-9\s\.\,\-\'\"]+?)$',
+        r'^(?:the\s+)?(?:ceo|president|founder|capital|author|director|creator|inventor|speed|distance|definition)\s+of\s+([a-zA-Z0-9\s\.\,\-\'\"]+?)$',
+        r'^(?:capital\s+of|history\s+of|biography\s+of)\s+([a-zA-Z0-9\s\.\,\-\'\"]+?)$',
+    ]
+    for p in patterns:
+        m = re.search(p, q_clean, re.IGNORECASE)
+        if m:
+            if extract_weather_location(q_clean) or evaluate_datetime_query(q_clean) or evaluate_math_expression(q_clean):
+                return None
+            return q_clean
+    return None
+
+
+def fetch_wikipedia(topic, timeout=WEB_SEARCH_TIMEOUT):
+    """
+    Queries Wikipedia API for factual entity summaries.
+    """
+    if not topic or not topic.strip():
+        return None
+    topic_clean = topic.strip()
+    encoded = urllib.parse.quote(topic_clean)
+    url = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={0}&utf8=&format=json&srlimit=1".format(encoded)
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "UTGPT/1.0 (https://github.com/surajyadav/utgpt)"}
+    )
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            items = data.get("query", {}).get("search", [])
+            if not items:
+                return None
+            title = items[0].get("title", "")
+            raw_snippet = items[0].get("snippet", "")
+            snippet = re.sub(r'<[^>]+>', '', raw_snippet)
+            snippet = snippet.replace('&quot;', '"').replace('&#039;', "'").replace('&amp;', '&')
+            snippet = " ".join(snippet.split())
+
+            try:
+                s_url = "https://en.wikipedia.org/api/rest_v1/page/summary/{0}".format(urllib.parse.quote(title))
+                s_req = urllib.request.Request(s_url, headers={"User-Agent": "UTGPT/1.0"})
+                with _urlopen(s_req, timeout=timeout) as s_resp:
+                    s_data = json.loads(s_resp.read().decode("utf-8", errors="ignore"))
+                    extract = s_data.get("extract", "")
+                    if extract:
+                        snippet = extract
+            except Exception:
+                pass
+
+            return {
+                "title": "Wikipedia: {0}".format(title),
+                "snippet": snippet,
+                "url": "https://en.wikipedia.org/wiki/{0}".format(urllib.parse.quote(title.replace(" ", "_")))
+            }
+    except Exception as e:
+        log_error("Wikipedia lookup failed for '{0}': {1}".format(topic, e))
+        return None
+
+
+class GroundingProvider:
+    name = "base"
+
+    def can_handle(self, query):
+        return True
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        return []
+
+
+class LocalCalculatorProvider(GroundingProvider):
+    name = "calculator"
+
+    def can_handle(self, query):
+        return evaluate_math_expression(query) is not None
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        res = evaluate_math_expression(query)
+        return [res] if res else []
+
+
+class LocalTimeDateProvider(GroundingProvider):
+    name = "datetime"
+
+    def can_handle(self, query):
+        return evaluate_datetime_query(query) is not None
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        res = evaluate_datetime_query(query)
+        return [res] if res else []
+
+
+class WeatherProvider(GroundingProvider):
+    name = "weather"
+
+    def can_handle(self, query):
+        return extract_weather_location(query) is not None
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        loc = extract_weather_location(query)
+        if loc:
+            card = fetch_weather(loc, timeout=timeout)
+            if card:
+                return [card]
+        return []
+
+
+class WikipediaKnowledgeProvider(GroundingProvider):
+    name = "wikipedia"
+
+    def can_handle(self, query):
+        return extract_knowledge_topic(query) is not None
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        topic = extract_knowledge_topic(query)
+        if topic:
+            card = fetch_wikipedia(topic, timeout=timeout)
+            if card:
+                return [card]
+        return []
+
+
+class DuckDuckGoLiteProvider(GroundingProvider):
+    name = "ddg_lite"
+
+    def can_handle(self, query):
+        return True
+
+    def resolve(self, query, timeout=WEB_SEARCH_TIMEOUT):
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        }
+        url = "https://lite.duckduckgo.com/lite/"
+        data = urllib.parse.urlencode({"q": query}).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with _urlopen(req, timeout=timeout) as response:
+                html = response.read().decode("utf-8", errors="ignore")
+                parser = DDGLiteParser()
+                parser.feed(html)
+                return parser.results
+        except Exception as e:
+            log_error("Web search failed for query '{0}': {1}".format(query, e))
+            return []
+
+
+class RetrievalPipeline:
+    def __init__(self, providers=None):
+        if providers is None:
+            self.providers = [
+                LocalCalculatorProvider(),
+                LocalTimeDateProvider(),
+                WeatherProvider(),
+                WikipediaKnowledgeProvider(),
+                DuckDuckGoLiteProvider(),
+            ]
+        else:
+            self.providers = list(providers)
+
+    def register_provider(self, provider, index=None):
+        if index is None:
+            self.providers.append(provider)
+        else:
+            self.providers.insert(index, provider)
+
+    def resolve(self, query, num_results=3, timeout=WEB_SEARCH_TIMEOUT):
+        clean_q = clean_search_query(query)
+        if not clean_q:
+            return []
+
+        results = []
+        for provider in self.providers:
+            if not provider.can_handle(clean_q):
+                continue
+            try:
+                items = provider.resolve(clean_q, timeout=timeout)
+                if items:
+                    for item in items:
+                        if not any(r.get("url") == item.get("url") for r in results):
+                            results.append(item)
+                        if len(results) >= num_results:
+                            return results[:num_results]
+            except Exception as e:
+                log_error("Provider '{0}' failed for query '{1}': {2}".format(provider.name, clean_q, e))
+
+        return results[:num_results]
+
+
+DEFAULT_RETRIEVAL_PIPELINE = RetrievalPipeline()
+
+
+def search_web(query, num_results=3, pipeline=None):
+    """
+    Queries the multi-tiered retrieval pipeline, returning structured grounding cards.
+    Tier 0: Local deterministic tools (math, datetime)
+    Tier 1: Knowledge and domain APIs (weather, Wikipedia)
+    Tier 2: Privacy-focused DuckDuckGo Lite search snippets
+
+    Results are cached in memory (30 min TTL) so repeat questions answer instantly.
     """
     cache_key = (query or "").strip().lower()
     now = time.time()
@@ -230,28 +643,8 @@ def search_web(query, num_results=3):
         if cached and now - cached[0] < WEB_SEARCH_CACHE_TTL:
             return [dict(item) for item in cached[1][:num_results]]
 
-    results = []
-    weather_loc = extract_weather_location(query)
-    if weather_loc:
-        weather_card = fetch_weather(weather_loc, timeout=WEB_SEARCH_TIMEOUT)
-        if weather_card:
-            results.append(weather_card)
-
-    remaining = max(1, num_results - len(results))
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
-    url = "https://lite.duckduckgo.com/lite/"
-    data = urllib.parse.urlencode({"q": query}).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers)
-    try:
-        with _urlopen(req, timeout=WEB_SEARCH_TIMEOUT) as response:
-            html = response.read().decode("utf-8", errors="ignore")
-            parser = DDGLiteParser()
-            parser.feed(html)
-            results.extend(parser.results[:remaining])
-    except Exception as e:
-        log_error("Web search failed for query '{0}': {1}".format(query, e))
+    active_pipeline = pipeline or DEFAULT_RETRIEVAL_PIPELINE
+    results = active_pipeline.resolve(query, num_results=num_results, timeout=WEB_SEARCH_TIMEOUT)
 
     if results:
         with WEB_SEARCH_CACHE_LOCK:
@@ -279,18 +672,33 @@ LLAMA_CLI_PATH_BUNDLED = os.path.join(APP_DIR, "assets", "llama-cli")
 LLAMA_CLI_PATH_WRITABLE = os.path.join(MODELS_DIR, "llama-cli")
 LLAMA_COMPLETION_PATH_BUNDLED = os.path.join(APP_DIR, "assets", "llama-completion")
 LLAMA_COMPLETION_PATH_WRITABLE = os.path.join(MODELS_DIR, "llama-completion")
+LLAMA_SERVER_PATH_BUNDLED = os.path.join(APP_DIR, "assets", "llama-server")
+LLAMA_SERVER_PATH_WRITABLE = os.path.join(MODELS_DIR, "llama-server")
+
+MAX_HISTORY_MESSAGES = 20
+MAX_HISTORY_CHARS = 6000
+SAVER_HISTORY_MESSAGES = 12
+SAVER_HISTORY_CHARS = 4000
+SAVER_THREADS = 2
+SAVER_MAX_CTX = 1024
+SAVER_MAX_TOKENS = 256
+
+
+def _build_llama_env():
+    env = os.environ.copy()
+    ld_library_paths = [os.path.join(APP_DIR, "assets"), MODELS_DIR]
+    if "LD_LIBRARY_PATH" in env and env["LD_LIBRARY_PATH"]:
+        env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths + [env["LD_LIBRARY_PATH"]])
+    else:
+        env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths)
+    return env
+
 
 def is_binary_working(path):
     if not os.path.exists(path):
         return False
     try:
-        env = os.environ.copy()
-        ld_library_paths = [os.path.join(APP_DIR, "assets")]
-        if "LD_LIBRARY_PATH" in env:
-            env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths + [env["LD_LIBRARY_PATH"]])
-        else:
-            env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths)
-            
+        env = _build_llama_env()
         res = subprocess.run([path, "-h"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2)
         if res.returncode != 0:
             log_error("Binary check failed for {0} with return code {1}. Stderr: {2}".format(path, res.returncode, res.stderr))
@@ -309,6 +717,11 @@ def get_llama_completion_path():
     if is_binary_working(LLAMA_COMPLETION_PATH_BUNDLED):
         return LLAMA_COMPLETION_PATH_BUNDLED
     return LLAMA_COMPLETION_PATH_WRITABLE
+
+def get_llama_server_path():
+    if is_binary_working(LLAMA_SERVER_PATH_BUNDLED):
+        return LLAMA_SERVER_PATH_BUNDLED
+    return LLAMA_SERVER_PATH_WRITABLE
 
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
 INFERENCE_LOCK = threading.Lock()
@@ -460,7 +873,10 @@ def _bg_fetch_catalog(ram_gb):
 
 
 def _ensure_models_dir():
-    os.makedirs(MODELS_DIR, exist_ok=True)
+    try:
+        os.makedirs(MODELS_DIR, exist_ok=True)
+    except OSError:
+        pass
     return MODELS_DIR
 
 
@@ -525,6 +941,10 @@ def _send_event(event_name, payload):
         pyotherside.send({"event": event_name, "payload": payload})
 
 
+if mirage_vision and hasattr(mirage_vision, "set_event_callback"):
+    mirage_vision.set_event_callback(_send_event)
+
+
 def _emit_download_progress(callback_ref, name, filename, progress):
     if callable(callback_ref):
         callback_ref(progress)
@@ -567,6 +987,10 @@ def _emit_download_paused(callback_ref, name, filename, progress):
 
 
 def _emit_token(callback_ref, text):
+    if not text:
+        return
+    if "llama_completion:" in text or "saving final output to session file" in text:
+        return
     if callable(callback_ref):
         callback_ref(text)
         return
@@ -575,21 +999,6 @@ def _emit_token(callback_ref, text):
             "requestId": str(callback_ref),
             "text": text
         })
-
-
-def clean_search_query(query):
-    if not query:
-        return ""
-    q = query.strip()
-    patterns = [
-        r"^(please\s+)?(can|could|would)\s+you\s+(please\s+)?(tell\s+me(\s+about)?|check(\s+for)?|search(\s+the\s+web)?(\s+for)?|find(\s+out)?|look\s+up)\s+",
-        r"^(please\s+)?(tell\s+me(\s+about)?|search(\s+for|\s+the\s+web\s+for)?|look\s+up|find)\s+",
-        r"^(hey\s+|hi\s+|hello\s+)?(can\s+you\s+)?(what\s+is|what\s+are|who\s+is|where\s+is)\s+",
-    ]
-    for p in patterns:
-        q = re.sub(p, "", q, flags=re.IGNORECASE).strip()
-    q = re.sub(r"[?!.]+$", "", q).strip()
-    return q if len(q) >= 2 else query.strip()
 
 
 def should_search_web(query):
@@ -617,6 +1026,14 @@ def should_search_web(query):
     if re.search(r"\b(who\s+won|score\s+of|game\s+score|standings|who\s+is\s+the\s+(current|new)?\s*(ceo|president|prime\s+minister))\b", q):
         return True
 
+    # Mathematical calculations
+    if evaluate_math_expression(query) is not None:
+        return True
+
+    # Current date and time inquiries
+    if evaluate_datetime_query(query) is not None:
+        return True
+
     return False
 
 
@@ -634,6 +1051,19 @@ def _emit_search_status(callback_ref, phase, query="", count=0, sources=None):
         if sources is not None:
             payload["sources"] = sources
         _send_event("web_search_status", payload)
+
+
+def _emit_perception_status(callback_ref, phase, image_path=""):
+    # Transient UI status only for image analysis
+    if callback_ref and not callable(callback_ref):
+        payload = {
+            "requestId": str(callback_ref),
+            "phase": phase,
+            "status": "Analyzing image..." if phase == "started" else phase
+        }
+        if image_path:
+            payload["image_path"] = image_path
+        _send_event("visual_perception_status", payload)
 
 
 def _emit_done(callback_ref, ok=True, error_message=""):
@@ -698,7 +1128,8 @@ def list_models():
 
 def get_free_storage():
     models_dir = _ensure_models_dir()
-    free_gb = shutil.disk_usage(models_dir).free / float(1024 ** 3)
+    target_dir = models_dir if os.path.exists(models_dir) else "."
+    free_gb = shutil.disk_usage(target_dir).free / float(1024 ** 3)
     return "{0:.1f} GB free".format(free_gb)
 
 
@@ -936,7 +1367,7 @@ def _download_and_extract_tar(url):
                     if f:
                         with open(dest_path, "wb") as dest_file:
                             dest_file.write(f.read())
-                        if basename in ["llama-cli", "llama-completion"] or basename.endswith(".so") or ".so." in basename:
+                        if basename in ["llama-cli", "llama-completion", "llama-server"] or basename.endswith(".so") or ".so." in basename:
                             os.chmod(dest_path, 0o755)
                         extracted_any = True
                 elif member.islnk() or member.issym():
@@ -1159,7 +1590,8 @@ def init_db():
                         role TEXT NOT NULL,
                         text TEXT NOT NULL,
                         timestamp REAL NOT NULL,
-                        sources TEXT DEFAULT ''
+                        sources TEXT DEFAULT '',
+                        image_path TEXT DEFAULT ''
                     )
                 """)
 
@@ -1173,6 +1605,11 @@ def init_db():
                 if 'sources' not in columns:
                     try:
                         cursor.execute("ALTER TABLE messages ADD COLUMN sources TEXT DEFAULT ''")
+                    except sqlite3.OperationalError:
+                        pass
+                if 'image_path' not in columns:
+                    try:
+                        cursor.execute("ALTER TABLE messages ADD COLUMN image_path TEXT DEFAULT ''")
                     except sqlite3.OperationalError:
                         pass
 
@@ -1212,14 +1649,6 @@ def delete_session(session_id):
         cursor.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         return True
 
-def rename_session(session_id, title):
-    if not session_id or not title:
-        return False
-    with _get_db_context() as conn:
-        cursor = conn.cursor()
-        cursor.execute("UPDATE sessions SET title = ? WHERE id = ?", (title.strip(), session_id))
-        return True
-
 def load_chat_history(session_id=None):
     with _get_db_context() as conn:
         cursor = conn.cursor()
@@ -1230,11 +1659,11 @@ def load_chat_history(session_id=None):
                 return []
             session_id = row[0]
 
-        cursor.execute("SELECT role, text, sources FROM messages WHERE session_id = ? ORDER BY id ASC", (session_id,))
+        cursor.execute("SELECT role, text, sources, image_path FROM messages WHERE session_id = ? ORDER BY id ASC", (session_id,))
         rows = cursor.fetchall()
-        return [{"role": r, "text": t, "sources": s or ""} for r, t, s in rows]
+        return [{"role": r, "text": t, "sources": s or "", "image_path": img or ""} for r, t, s, img in rows]
 
-def add_chat_message(role, text, session_id=None, sources=""):
+def add_chat_message(role, text, session_id=None, sources="", image_path=""):
     with _get_db_context() as conn:
         cursor = conn.cursor()
         if not session_id:
@@ -1248,8 +1677,8 @@ def add_chat_message(role, text, session_id=None, sources=""):
             cursor.execute("INSERT INTO sessions (title, created_at) VALUES (?, ?)", (title, time.time()))
             session_id = cursor.lastrowid
 
-        cursor.execute("INSERT INTO messages (session_id, role, text, timestamp, sources) VALUES (?, ?, ?, ?, ?)", 
-                       (session_id, role, text, time.time(), sources or ""))
+        cursor.execute("INSERT INTO messages (session_id, role, text, timestamp, sources, image_path) VALUES (?, ?, ?, ?, ?, ?)", 
+                       (session_id, role, text, time.time(), sources or "", image_path or ""))
         return session_id
 
 def clear_chat_history():
@@ -1298,12 +1727,108 @@ def get_model_metadata(model_filename):
 
     return None
 
-def get_prompt_and_boundary(model_filename, current_query, recent_history, context_msgs):
+def normalize_image_path(image_path):
+    if not image_path:
+        return ""
+    clean = str(image_path).strip()
+    if clean.startswith("file://"):
+        clean = urllib.parse.unquote(clean[7:])
+        if clean.startswith("localhost/"):
+            clean = clean[9:]
+    elif clean.startswith("file:/"):
+        clean = urllib.parse.unquote(clean[5:])
+    elif clean.startswith("file:"):
+        clean = urllib.parse.unquote(clean[5:])
+    elif "%" in clean:
+        clean = urllib.parse.unquote(clean)
+    if not clean.startswith("/") and os.path.exists("/" + clean):
+        clean = "/" + clean
+    return clean
+
+
+def _ensure_attachments_dir():
+    candidates = [
+        os.path.expanduser("~/.local/share/utgpt.surajyadav/attachments"),
+        "/tmp/utgpt_attachments",
+        "/tmp"
+    ]
+    for d in candidates:
+        try:
+            os.makedirs(d, exist_ok=True)
+            if os.path.exists(d) and os.access(d, os.W_OK):
+                return d
+        except OSError:
+            continue
+    return "/tmp"
+
+
+def stage_image_attachment(file_path):
+    clean_path = normalize_image_path(file_path)
+    if not clean_path or not os.path.exists(clean_path):
+        log_error("stage_image_attachment: file not found: {0}".format(clean_path))
+        return ""
+
+    attachments_dir = _ensure_attachments_dir()
+    filename = os.path.basename(clean_path)
+    timestamp = int(time.time() * 1000)
+    dest_path = os.path.join(attachments_dir, f"{timestamp}_{filename}")
+    try:
+        shutil.copy2(clean_path, dest_path)
+        log_info("stage_image_attachment: staged image to {0}".format(dest_path))
+        return dest_path
+    except Exception as e:
+        log_error("stage_image_attachment copy error: {0}".format(e))
+        return clean_path
+
+
+def open_desktop_image_picker():
+    try:
+        res = subprocess.run(
+            ["zenity", "--file-selection", "--title=Select Image", "--file-filter=Image files | *.png *.jpg *.jpeg *.webp *.bmp", "--file-filter=All files | *"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception as e:
+        log_error("open_desktop_image_picker error: {0}".format(e))
+    return ""
+
+
+def get_prompt_and_boundary(model_filename, current_query, recent_history, context_msgs, image_path="", vision_enabled=True):
     """
     Formats the conversation prompt using model-specific templates,
     integrating real-time context (such as web search) in the system prompt.
     Includes context window budgeting to prevent leakage and out-of-token crashes.
     """
+    effective_query = current_query
+    clean_image = normalize_image_path(image_path)
+    vision_active = False
+
+    if vision_enabled and clean_image and os.path.exists(clean_image):
+        obs = get_image_perception(clean_image, vision_enabled=vision_enabled)
+        if obs:
+            vision_active = True
+            prompt_query = current_query.strip() if current_query else ""
+            if not prompt_query:
+                prompt_query = "Describe this image in detail based on the visual observation."
+            effective_query = f"{obs}\n\n{prompt_query}"
+
+    # Check recent history for image attachments if vision is enabled
+    processed_history = []
+    for msg in recent_history:
+        m_copy = dict(msg)
+        hist_img = normalize_image_path(m_copy.get("image_path", ""))
+        if vision_enabled and hist_img and os.path.exists(hist_img):
+            vision_active = True
+            hist_obs = get_image_perception(hist_img, vision_enabled=vision_enabled)
+            if hist_obs and "[Visual Observation]" not in m_copy.get("content", ""):
+                orig_c = m_copy.get("content", "")
+                m_copy["content"] = f"{hist_obs}\n\n{orig_c}" if orig_c else hist_obs
+        processed_history.append(m_copy)
+
     model_lower = model_filename.lower()
     metadata = get_model_metadata(model_filename)
     
@@ -1331,14 +1856,14 @@ def get_prompt_and_boundary(model_filename, current_query, recent_history, conte
 
     # Context budgeting: reserve 25% of context window for generation
     safe_token_budget = int(max_context * 0.75)
-    query_tokens = len(current_query) // 4
+    query_tokens = len(effective_query) // 4
     
     allowed_recent_history = []
     allowed_context_msgs = []
     current_tokens = query_tokens + 50  # buffer for system prompt structure
 
     # 1. Budget recent chat history first (newest to oldest)
-    for msg in reversed(recent_history):
+    for msg in reversed(processed_history):
         content = msg.get("content", "")
         msg_tok = len(content) // 4
         if current_tokens + msg_tok < safe_token_budget:
@@ -1360,85 +1885,87 @@ def get_prompt_and_boundary(model_filename, current_query, recent_history, conte
             if text_cleaned:
                 context_str += f"{text_cleaned}\n\n"
 
+    base_system = "You are a helpful assistant."
+    if vision_active:
+        vision_instruction = (
+            "You have on-device visual perception enabled via Cactus Mirage. "
+            "When an image is attached, a [Visual Observation] block provides accurate ground-truth visual data "
+            "(Primary Subject, scene description, detected objects with spatial positions, OCR text, and visual analysis). "
+            "Use this visual observation as direct ground truth to answer questions about the image naturally, "
+            "accurately, and in detail. Focus on the Primary Subject and Detected Objects. "
+            "Never hallucinate unseen objects, and never claim or refuse that you cannot see images."
+        )
+        system_content = f"{base_system}\n\n{vision_instruction}"
+    else:
+        system_content = base_system
+
+    if context_str:
+        system_content += f"\n\n{context_str}"
+
     # Format using resolved template_type
     prompt = ""
     boundary = ""
     if template_type == "llama3":
-        system_content = "You are a helpful assistant."
-        if context_str:
-            system_content += f"\n\n{context_str}"
         prompt = f"<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n{system_content}<|eot_id|>"
         for msg in allowed_recent_history:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             prompt += f"<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"
-        prompt += f"<|start_header_id|>user<|end_header_id|>\n\n{current_query}<|eot_id|>"
+        prompt += f"<|start_header_id|>user<|end_header_id|>\n\n{effective_query}<|eot_id|>"
         prompt += "<|start_header_id|>assistant<|end_header_id|>\n\n"
         boundary = "<|start_header_id|>assistant<|end_header_id|>\n\n"
 
     elif template_type == "chatml":
-        system_content = "You are a helpful assistant."
-        if context_str:
-            system_content += f"\n\n{context_str}"
         prompt = f"<|im_start|>system\n{system_content}<|im_end|>\n"
         for msg in allowed_recent_history:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             prompt += f"<|im_start|>{role}\n{content}<|im_end|>\n"
-        prompt += f"<|im_start|>user\n{current_query}<|im_end|>\n"
+        prompt += f"<|im_start|>user\n{effective_query}<|im_end|>\n"
         prompt += "<|im_start|>assistant\n"
         boundary = "<|im_start|>assistant\n"
 
     elif template_type == "zephyr":
-        system_content = "You are a helpful assistant."
-        if context_str:
-            system_content += f"\n\n{context_str}"
         prompt = f"<|system|>\n{system_content}</s>\n"
         for msg in allowed_recent_history:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             prompt += f"<|{role}|>\n{content}</s>\n"
-        prompt += f"<|user|>\n{current_query}</s>\n"
+        prompt += f"<|user|>\n{effective_query}</s>\n"
         prompt += "<|assistant|>\n"
         boundary = "<|assistant|>\n"
 
     elif template_type == "gemma":
-        system_content = "You are a helpful assistant."
-        if context_str:
-            system_content += f"\n{context_str}"
         prompt = "<bos>"
         prompt += f"<start_of_turn>system\n{system_content}<end_of_turn>\n"
         for msg in allowed_recent_history:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             prompt += f"<start_of_turn>{role}\n{content}<end_of_turn>\n"
-        prompt += f"<start_of_turn>user\n{current_query}<end_of_turn>\n"
+        prompt += f"<start_of_turn>user\n{effective_query}<end_of_turn>\n"
         prompt += "<start_of_turn>assistant\n"
         boundary = "<start_of_turn>assistant\n"
 
     elif template_type == "phi3":
-        system_content = "You are a helpful assistant."
-        if context_str:
-            system_content += f"\n{context_str}"
         prompt = "<s>"
         prompt += f"<|system|>\n{system_content}<|end|>\n"
         for msg in allowed_recent_history:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             prompt += f"<|{role}|>\n{content}<|end|>\n"
-        prompt += f"<|user|>\n{current_query}<|end|>\n"
+        prompt += f"<|user|>\n{effective_query}<|end|>\n"
         prompt += "<|assistant|>\n"
         boundary = "<|assistant|>\n"
 
     else:
         prompt = ""
-        if context_str:
-            prompt += f"System: {context_str}\n"
+        if system_content:
+            prompt += f"System: {system_content}\n"
         for msg in allowed_recent_history:
             role = msg.get("role", "user").capitalize()
             content = msg.get("content", "")
             prompt += f"{role}: {content}\n"
-        prompt += f"User: {current_query}\nAssistant:"
+        prompt += f"User: {effective_query}\nAssistant:"
         boundary = "Assistant:"
 
     if "deepseek-r1" in model_lower:
@@ -1446,18 +1973,298 @@ def get_prompt_and_boundary(model_filename, current_query, recent_history, conte
 
     return prompt, boundary
 
-def run_inference(model_filename, user_message, temperature, max_tokens, *args):
-    defaults = [4, 2048, "auto", "f16", False, None, None, ""]
+def _bound_recent_history(recent_history, max_messages=MAX_HISTORY_MESSAGES, max_chars=MAX_HISTORY_CHARS):
+    if not recent_history or not isinstance(recent_history, list):
+        return []
+    recent = recent_history[-max_messages:]
+    picked = []
+    total_chars = 0
+    for msg in reversed(recent):
+        content = msg.get("content", "") if isinstance(msg, dict) else str(msg)
+        msg_len = len(content)
+        if picked and total_chars + msg_len > max_chars:
+            break
+        total_chars += msg_len
+        picked.insert(0, msg)
+    return picked
+
+
+_SERVER_LOCK = threading.Lock()
+_SERVER_STATE = {
+    "process": None,
+    "port": None,
+    "model_path": None,
+    "threads": None,
+    "ctx_size": None,
+    "flash_attn": None,
+    "kv_cache": None,
+    "idle_timer": None,
+    "auto_unload_minutes": 10,
+}
+
+
+def _find_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _clear_idle_timer_locked():
+    timer = _SERVER_STATE.get("idle_timer")
+    if timer is not None:
+        try:
+            timer.cancel()
+        except Exception:
+            pass
+        _SERVER_STATE["idle_timer"] = None
+
+
+def _arm_idle_timer(auto_unload_minutes):
+    try:
+        minutes = int(auto_unload_minutes)
+    except (ValueError, TypeError):
+        minutes = 10
+    with _SERVER_LOCK:
+        _clear_idle_timer_locked()
+        _SERVER_STATE["auto_unload_minutes"] = minutes
+        if minutes <= 0 or _SERVER_STATE.get("process") is None:
+            return
+        timer = threading.Timer(minutes * 60.0, unload_model)
+        timer.daemon = True
+        timer.start()
+        _SERVER_STATE["idle_timer"] = timer
+
+
+def unload_model():
+    with _SERVER_LOCK:
+        _clear_idle_timer_locked()
+        proc = _SERVER_STATE.get("process")
+        _SERVER_STATE["process"] = None
+        _SERVER_STATE["port"] = None
+        _SERVER_STATE["model_path"] = None
+        _SERVER_STATE["threads"] = None
+        _SERVER_STATE["ctx_size"] = None
+        _SERVER_STATE["flash_attn"] = None
+        _SERVER_STATE["kv_cache"] = None
+    if proc is not None:
+        _terminate_process(proc)
+        log_info("Unloaded persistent llama-server from memory")
+    _send_event("model_status", {"loaded": False, "model": ""})
+    return True
+
+
+def get_loaded_model_status():
+    server_path = get_llama_server_path()
+    with _SERVER_LOCK:
+        proc = _SERVER_STATE.get("process")
+        alive = proc is not None and proc.poll() is None
+        model_path = _SERVER_STATE.get("model_path") if alive else None
+    return {
+        "loaded": bool(alive and model_path),
+        "model": os.path.basename(model_path) if model_path else "",
+        "engine": "server" if alive else "subprocess",
+        "server_available": os.path.exists(server_path),
+    }
+
+
+def _ensure_llama_server(model_path, threads, ctx_size, flash_attn, kv_cache, cancel_token=None):
+    server_path = get_llama_server_path()
+    if not os.path.exists(server_path):
+        return None
+    if not os.access(server_path, os.X_OK):
+        try:
+            os.chmod(server_path, 0o755)
+        except OSError as chmod_err:
+            log_error("Cannot mark llama-server executable: {0}".format(chmod_err))
+            return None
+    if not os.access(server_path, os.X_OK):
+        return None
+
+    with _SERVER_LOCK:
+        _clear_idle_timer_locked()
+        proc = _SERVER_STATE.get("process")
+        if (
+            proc is not None
+            and proc.poll() is None
+            and _SERVER_STATE.get("model_path") == model_path
+            and _SERVER_STATE.get("threads") == threads
+            and _SERVER_STATE.get("ctx_size") == ctx_size
+            and _SERVER_STATE.get("flash_attn") == flash_attn
+            and _SERVER_STATE.get("kv_cache") == kv_cache
+        ):
+            return _SERVER_STATE["port"]
+
+    if proc is not None:
+        unload_model()
+
+    port = _find_free_port()
+    batch_size = min(512, max(32, ctx_size))
+    ubatch_size = min(256, batch_size)
+    cmd = [
+        server_path,
+        "-m", model_path,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "-t", str(int(threads)),
+        "-tb", str(int(threads)),
+        "-c", str(int(ctx_size)),
+        "-b", str(batch_size),
+        "-ub", str(ubatch_size),
+        "-fa", str(flash_attn),
+        "--no-webui",
+    ]
+    if kv_cache in ("q8_0", "q4_0"):
+        cmd.extend(["-ctk", kv_cache, "-ctv", kv_cache])
+
+    env = _build_llama_env()
+    preexec = _preexec_set_pdeathsig if sys.platform.startswith("linux") else None
+    log_info("Starting persistent llama-server on port {0} for {1}".format(port, os.path.basename(model_path)))
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env,
+            preexec_fn=preexec,
+        )
+    except Exception as popen_err:
+        log_error("Failed to start llama-server ({0}), falling back to subprocess".format(popen_err))
+        return None
+
+    health_url = "http://127.0.0.1:{0}/health".format(port)
+    deadline = time.time() + 45.0
+    ready = False
+    while time.time() < deadline:
+        if cancel_token is not None and cancel_token.is_set():
+            _terminate_process(proc)
+            return None
+        if proc.poll() is not None:
+            err = b""
+            try:
+                err = proc.stderr.read() if proc.stderr else b""
+            except Exception:
+                pass
+            log_error("llama-server exited early ({0}): {1}".format(proc.returncode, err.decode("utf-8", errors="replace")))
+            return None
+        try:
+            with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    ready = True
+                    break
+        except Exception:
+            time.sleep(0.15)
+
+    if not ready:
+        _terminate_process(proc)
+        log_error("Timed out waiting for llama-server /health on port {0}".format(port))
+        return None
+
+    with _SERVER_LOCK:
+        _SERVER_STATE["process"] = proc
+        _SERVER_STATE["port"] = port
+        _SERVER_STATE["model_path"] = model_path
+        _SERVER_STATE["threads"] = threads
+        _SERVER_STATE["ctx_size"] = ctx_size
+        _SERVER_STATE["flash_attn"] = flash_attn
+        _SERVER_STATE["kv_cache"] = kv_cache
+
+    _send_event("model_status", {"loaded": True, "model": os.path.basename(model_path)})
+    return port
+
+
+def _run_server_completion(port, model_filename, prompt, temperature, max_tokens, stop_tokens, token_callback, done_callback, cancel_token):
+    url = "http://127.0.0.1:{0}/completion".format(port)
+    payload = json.dumps({
+        "prompt": prompt,
+        "n_predict": int(max_tokens),
+        "temperature": float(temperature),
+        "stop": stop_tokens,
+        "stream": True,
+        "cache_prompt": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        method="POST",
+    )
+
+    has_emitted_content = False
+    if "deepseek-r1" in model_filename.lower():
+        _emit_token(token_callback, "<think>\n")
+        has_emitted_content = True
+
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for raw_line in resp:
+            if cancel_token.is_set():
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except ValueError:
+                continue
+            text = chunk.get("content", "")
+            if text:
+                if not has_emitted_content:
+                    text = text.lstrip()
+                    if not text:
+                        continue
+                    has_emitted_content = True
+                for marker in ("<|im_end|>", "</im_end>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "</s>"):
+                    text = text.replace(marker, "")
+                if text:
+                    _emit_token(token_callback, text)
+            if chunk.get("stop"):
+                break
+
+    if not cancel_token.is_set():
+        _emit_done(done_callback, ok=True, error_message="")
+    return True
+
+
+def run_inference(model_filename, user_message, temperature, max_tokens, *args, **kwargs):
+    defaults = [4, 2048, "auto", "f16", False, None, None, "", "", True, False, 10]
+    image_path = kwargs.get("image_path", "")
+    vision_enabled = kwargs.get("vision_enabled", True)
+    battery_saver = bool(kwargs.get("battery_saver", False))
+    auto_unload_minutes = kwargs.get("auto_unload_minutes", 10)
+
     if len(args) == 2 and (callable(args[0]) or (isinstance(args[0], str) and not str(args[0]).isdigit())):
         threads, ctx_size, flash_attn, kv_cache, web_search_enabled = defaults[:5]
         token_callback, done_callback = args
         session_id = defaults[7]
+        img_arg = defaults[8]
+        vis_enabled_arg = defaults[9]
     elif len(args) == 3 and (callable(args[0]) or (isinstance(args[0], str) and not str(args[0]).isdigit())):
         threads, ctx_size, flash_attn, kv_cache, web_search_enabled = defaults[:5]
         token_callback, done_callback, session_id = args
+        img_arg = defaults[8]
+        vis_enabled_arg = defaults[9]
+    elif len(args) == 4 and (callable(args[0]) or (isinstance(args[0], str) and not str(args[0]).isdigit())):
+        threads, ctx_size, flash_attn, kv_cache, web_search_enabled = defaults[:5]
+        token_callback, done_callback, session_id, img_arg = args
+        vis_enabled_arg = defaults[9]
+    elif len(args) == 5 and (callable(args[0]) or (isinstance(args[0], str) and not str(args[0]).isdigit())):
+        threads, ctx_size, flash_attn, kv_cache, web_search_enabled = defaults[:5]
+        token_callback, done_callback, session_id, img_arg, vis_enabled_arg = args
     else:
         values = list(args) + defaults[len(args):]
-        threads, ctx_size, flash_attn, kv_cache, web_search_enabled, token_callback, done_callback, session_id = values[:8]
+        threads, ctx_size, flash_attn, kv_cache, web_search_enabled, token_callback, done_callback, session_id, img_arg, vis_enabled_arg, saver_arg, unload_arg = values[:12]
+        if "battery_saver" not in kwargs:
+            battery_saver = bool(saver_arg)
+        if "auto_unload_minutes" not in kwargs:
+            auto_unload_minutes = unload_arg
+
+    if not image_path and img_arg:
+        image_path = str(img_arg).strip()
+    if vis_enabled_arg is not None:
+        vision_enabled = bool(vis_enabled_arg)
 
     try:
         threads = int(threads)
@@ -1467,6 +2274,13 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
         ctx_size = int(ctx_size)
     except (ValueError, TypeError):
         ctx_size = 2048
+    if battery_saver:
+        threads = min(threads, SAVER_THREADS)
+        ctx_size = min(ctx_size, SAVER_MAX_CTX)
+        try:
+            max_tokens = min(int(max_tokens), SAVER_MAX_TOKENS)
+        except (ValueError, TypeError):
+            max_tokens = SAVER_MAX_TOKENS
     session_id = str(session_id or "").strip()
     if session_id in ("null", "undefined"):
         session_id = ""
@@ -1484,12 +2298,36 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
     log_info("Entering run_inference with model={0}, threads={1}, ctx_size={2}, flash_attn={3}, web_search={4}, session_id={5}".format(
         model_filename, threads, ctx_size, flash_attn, web_search_val, session_id or "none"))
     
-    if isinstance(user_message, list) and len(user_message) > 0:
-        current_query = user_message[-1].get("content", "")
-        recent_history = user_message[-5:-1] if len(user_message) > 1 else []
+    if isinstance(user_message, dict):
+        if not image_path:
+            image_path = user_message.get("image_path") or user_message.get("image") or ""
+        current_query = user_message.get("content") or user_message.get("query") or user_message.get("text") or ""
+        recent_history = []
+    elif isinstance(user_message, tuple) and len(user_message) >= 2:
+        current_query = str(user_message[0])
+        if not image_path:
+            image_path = str(user_message[1])
+        recent_history = []
+    elif isinstance(user_message, list) and len(user_message) > 0:
+        last_item = user_message[-1]
+        if isinstance(last_item, dict):
+            current_query = last_item.get("content", "")
+            if not image_path:
+                image_path = last_item.get("image_path") or last_item.get("image") or ""
+        else:
+            current_query = str(last_item)
+        recent_history = user_message[-21:-1] if len(user_message) > 1 else []
     else:
         current_query = str(user_message)
         recent_history = []
+
+    hist_limit = SAVER_HISTORY_MESSAGES if battery_saver else MAX_HISTORY_MESSAGES
+    char_limit = SAVER_HISTORY_CHARS if battery_saver else MAX_HISTORY_CHARS
+    recent_history = _bound_recent_history(recent_history, max_messages=hist_limit, max_chars=char_limit)
+
+    image_path = str(image_path or "").strip()
+    if image_path in ("null", "undefined"):
+        image_path = ""
 
     model_path = os.path.join(_ensure_models_dir(), model_filename)
 
@@ -1504,7 +2342,8 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
         return False
 
     cli_path = get_llama_completion_path() if os.path.exists(get_llama_completion_path()) else get_llama_cli_path()
-    if not os.path.exists(cli_path):
+    server_path = get_llama_server_path()
+    if not os.path.exists(cli_path) and not os.path.exists(server_path):
         global LLAMA_CLI_ERROR, LLAMA_CLI_DOWNLOADING
         if LLAMA_CLI_ERROR:
             error_msg = "Missing inference engine. Downloader error: " + str(LLAMA_CLI_ERROR)
@@ -1569,8 +2408,27 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
                 _emit_done(done_callback, ok=False, error_message="Inference canceled")
                 return
 
+            clean_img = normalize_image_path(image_path)
+            if clean_img and os.path.exists(clean_img) and mirage_vision and vision_enabled:
+                log_info("Analyzing image at: {0}".format(clean_img))
+                _emit_perception_status(token_callback, "started", image_path=clean_img)
+                try:
+                    obs = mirage_vision.get_image_perception(clean_img, vision_enabled=True)
+                    log_info("Mirage perception generated for {0} (length={1})".format(clean_img, len(obs) if obs else 0))
+                    log_debug("Visual Observation:\n{0}".format(obs))
+                except Exception as img_err:
+                    log_error("Image perception error: {0}".format(img_err))
+                finally:
+                    _emit_perception_status(token_callback, "finished", image_path=clean_img)
+
+            if cancel_token.is_set():
+                _emit_done(done_callback, ok=False, error_message="Inference canceled")
+                return
+
             context_msgs = web_context_msgs
-            prompt, boundary = get_prompt_and_boundary(model_filename, current_query, recent_history, context_msgs)
+            prompt, boundary = get_prompt_and_boundary(
+                model_filename, current_query, recent_history, context_msgs, image_path=clean_img, vision_enabled=vision_enabled
+            )
             log_debug("Constructed prompt: {0}".format(repr(prompt)))
 
             is_completion = "llama-completion" in cli_path
@@ -1625,6 +2483,21 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
             for token in stop_tokens:
                 additional_args.extend(["-r", token])
 
+            # Fast path: keep model warm in persistent llama-server when available
+            if os.path.exists(server_path):
+                port = _ensure_llama_server(model_path, threads, ctx_size, flash_attn, kv_cache, cancel_token=cancel_token)
+                if port:
+                    try:
+                        _run_server_completion(
+                            port, model_filename, prompt, temperature, max_tokens,
+                            stop_tokens, token_callback, done_callback, cancel_token
+                        )
+                        _arm_idle_timer(auto_unload_minutes)
+                        return
+                    except Exception as srv_err:
+                        log_error("llama-server completion failed, falling back to subprocess: {0}".format(srv_err))
+                        unload_model()
+
             if is_completion and session_id:
                 cache_dir = _ensure_prompt_cache_dir()
                 safe_session = re.sub(r'[^a-zA-Z0-9_-]', '_', str(session_id))
@@ -1661,12 +2534,7 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
                 ]
             args.extend(additional_args)
 
-            env = os.environ.copy()
-            ld_library_paths = [os.path.join(APP_DIR, "assets")]
-            if "LD_LIBRARY_PATH" in env:
-                env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths + [env["LD_LIBRARY_PATH"]])
-            else:
-                env["LD_LIBRARY_PATH"] = os.path.pathsep.join(ld_library_paths)
+            env = _build_llama_env()
 
             if cancel_token.is_set():
                 _emit_done(done_callback, ok=False, error_message="Inference canceled")
@@ -1745,6 +2613,11 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
                         output_buffer = output_buffer.lstrip()
                     for marker in (" [end of text]", "[end of text]", "<|im_end|>", "</im_end>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "</s>"):
                         output_buffer = output_buffer.replace(marker, "")
+                    if "llama_completion:" in output_buffer:
+                        output_buffer = output_buffer.split("llama_completion:")[0]
+                    if "saving final output to session file" in output_buffer:
+                        output_buffer = output_buffer.split("saving final output to session file")[0]
+                    output_buffer = output_buffer.rstrip()
                     if output_buffer:
                         log_debug("Emitting remaining buffer content: {0}".format(repr(output_buffer)))
                         _emit_token(token_callback, output_buffer)
@@ -1769,9 +2642,9 @@ def run_inference(model_filename, user_message, temperature, max_tokens, *args):
             with INFERENCE_LOCK:
                 ACTIVE_TOKENS.discard(cancel_token)
             if process is not None:
-                if process.stdout is not None:
+                if process.stdout is not None and hasattr(process.stdout, "close"):
                     process.stdout.close()
-                if process.stderr is not None:
+                if process.stderr is not None and hasattr(process.stderr, "close"):
                     process.stderr.close()
             _unregister_process(process)
 
@@ -1791,6 +2664,7 @@ def stop_all_inference():
         _terminate_process(process)
 
 atexit.register(stop_all_inference)
+atexit.register(unload_model)
 
 
 def import_local_model_thread(file_url, request_id):
@@ -1872,6 +2746,237 @@ def import_local_model(file_url):
     return request_id
 
 
+def list_hf_gguf_files(repo):
+    clean_repo = str(repo or "").strip().strip("/")
+    if "/" not in clean_repo or len(clean_repo.split("/")) != 2:
+        return {
+            "ok": False,
+            "error": 'Repo must look like "owner/name", e.g. bartowski/Qwen2.5-0.5B-Instruct-GGUF',
+            "files": [],
+        }
+    api_url = "https://huggingface.co/api/models/{0}".format(clean_repo)
+    try:
+        req = urllib.request.Request(api_url, headers={"User-Agent": "UTGPT/0.1"})
+        with _urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            msg = "This repo is gated or private. Use a public *-GGUF mirror instead."
+        elif e.code == 404:
+            msg = "Hugging Face repo not found (404). Check the repo id."
+        else:
+            msg = "Hugging Face API error ({0}).".format(e.code)
+        return {"ok": False, "error": msg, "files": []}
+    except Exception as e:
+        return {"ok": False, "error": str(e), "files": []}
+
+    siblings = data.get("siblings") or []
+    gguf_files = [
+        s.get("rfilename", "")
+        for s in siblings
+        if isinstance(s, dict)
+        and str(s.get("rfilename", "")).lower().endswith(".gguf")
+        and "/" not in str(s.get("rfilename", ""))
+    ]
+
+    def _quant_rank(fname):
+        low = fname.lower()
+        if "q4_k_m" in low:
+            return 0
+        if "q4" in low:
+            return 1
+        if "q5" in low:
+            return 2
+        if "q8" in low:
+            return 3
+        return 4
+
+    gguf_files.sort(key=lambda f: (_quant_rank(f), f.lower()))
+    if not gguf_files:
+        return {"ok": False, "error": "No .gguf files found in that repo.", "files": []}
+
+    items = []
+    for fname in gguf_files:
+        encoded_file = urllib.parse.quote(fname, safe="/")
+        items.append({
+            "filename": fname,
+            "url": "https://huggingface.co/{0}/resolve/main/{1}".format(clean_repo, encoded_file),
+        })
+    return {"ok": True, "repo": clean_repo, "files": items}
+
+
+def download_model_from_url(url, display_name="", request_id=None):
+    clean_url = str(url or "").strip()
+    if not re.match(r"^https://", clean_url, re.IGNORECASE):
+        return {"ok": False, "error": "Enter a direct https:// link to a .gguf file."}
+    path_part = clean_url.split("?")[0].split("#")[0]
+    base_name = path_part.split("/")[-1]
+    if not base_name.lower().endswith(".gguf"):
+        return {"ok": False, "error": "URL must point directly to a .gguf file."}
+
+    name = str(display_name or "").strip() or base_name
+    req_id = request_id or ("url-download-" + str(int(time.time() * 1000)))
+    started = download_model(name, clean_url, req_id)
+    return {
+        "ok": bool(started),
+        "name": name,
+        "filename": base_name,
+        "url": clean_url,
+        "requestId": req_id,
+    }
+
+
+def _ensure_exports_dir():
+    primary = os.path.expanduser("~/.local/share/utgpt.surajyadav/exports")
+    try:
+        os.makedirs(primary, exist_ok=True)
+        return primary
+    except OSError:
+        fallback = os.path.join("/tmp", "utgpt_exports")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+
+def _sanitize_export_name(title):
+    clean = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(title or "").lower()).strip("-")[:32]
+    return clean or "chat"
+
+
+def export_session(session_id, fmt="markdown"):
+    if not session_id:
+        return {"ok": False, "error": "No active session to export."}
+    messages = load_chat_history(session_id)
+    if not messages:
+        return {"ok": False, "error": "Session has no messages to export."}
+
+    sessions = get_sessions()
+    title = "UTGPT Chat"
+    for s in sessions:
+        if s.get("id") == session_id:
+            title = s.get("title") or title
+            break
+
+    fmt_clean = str(fmt or "markdown").lower().strip()
+    ext = "md" if fmt_clean == "markdown" else ("json" if fmt_clean == "json" else "txt")
+
+    if fmt_clean == "json":
+        content = json.dumps({"id": session_id, "title": title, "messages": messages}, indent=2, ensure_ascii=False)
+    elif fmt_clean == "text":
+        lines = ["=== {0} ===".format(title), ""]
+        for m in messages:
+            role = str(m.get("role", "user")).capitalize()
+            lines.append("[{0}]:".format(role))
+            if m.get("image_path"):
+                lines.append("[Image: {0}]".format(os.path.basename(m["image_path"])))
+            lines.append(m.get("text", ""))
+            lines.append("")
+        content = "\n".join(lines)
+    else:
+        lines = ["# {0}".format(title), "", "---", ""]
+        for m in messages:
+            role = "User" if m.get("role") == "user" else "Assistant"
+            lines.append("### {0}".format(role))
+            lines.append("")
+            if m.get("image_path"):
+                lines.append("*[Attached image: {0}]*".format(os.path.basename(m["image_path"])))
+                lines.append("")
+            lines.append(m.get("text", ""))
+            lines.append("")
+        content = "\n".join(lines)
+
+    exports_dir = _ensure_exports_dir()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    fname = "{0}-{1}.{2}".format(_sanitize_export_name(title), stamp, ext)
+    out_path = os.path.join(exports_dir, fname)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return {"ok": True, "path": out_path, "content": content, "format": fmt_clean}
+
+
+def export_all_sessions():
+    sessions = get_sessions()
+    bundle = []
+    for s in sessions:
+        sid = s.get("id")
+        if not sid:
+            continue
+        bundle.append({
+            "id": sid,
+            "title": s.get("title", "Chat"),
+            "updated_at": s.get("updated_at", ""),
+            "messages": load_chat_history(sid),
+        })
+    exports_dir = _ensure_exports_dir()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_path = os.path.join(exports_dir, "utgpt-backup-{0}.json".format(stamp))
+    content = json.dumps(bundle, indent=2, ensure_ascii=False)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return {"ok": True, "path": out_path, "count": len(bundle)}
+
+
+def import_sessions_json(file_url):
+    parsed = urllib.parse.urlparse(str(file_url or ""))
+    source_path = urllib.request.url2pathname(parsed.path) if parsed.scheme == "file" else str(file_url or "")
+    if not source_path or not os.path.exists(source_path):
+        return {"ok": False, "error": "Backup file not found.", "imported": 0}
+    try:
+        with open(source_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as e:
+        return {"ok": False, "error": "Invalid JSON backup: {0}".format(e), "imported": 0}
+
+    if isinstance(raw, dict):
+        items = [raw]
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return {"ok": False, "error": "Unsupported backup format.", "imported": 0}
+
+    existing_titles_times = {(s.get("title"), s.get("created_at")) for s in get_sessions()}
+    imported = 0
+    with _get_db_context() as conn:
+        cursor = conn.cursor()
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            msgs = entry.get("messages")
+            if not isinstance(msgs, list) or not msgs:
+                continue
+            title = str(entry.get("title") or "Imported Chat")[:60]
+            created_at = entry.get("created_at") or entry.get("createdAt") or time.time()
+            try:
+                created_at = float(created_at)
+            except (ValueError, TypeError):
+                created_at = time.time()
+            if (title, created_at) in existing_titles_times:
+                continue
+            cursor.execute("INSERT INTO sessions (title, created_at) VALUES (?, ?)", (title, created_at))
+            new_sid = cursor.lastrowid
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role") or "user")
+                text = m.get("text") if "text" in m else m.get("content", "")
+                ts = m.get("timestamp") or created_at
+                try:
+                    ts = float(ts)
+                except (ValueError, TypeError):
+                    ts = created_at
+                sources = m.get("sources") or ""
+                if not isinstance(sources, str):
+                    sources = json.dumps(sources)
+                img_path = str(m.get("image_path") or "")
+                cursor.execute(
+                    "INSERT INTO messages (session_id, role, text, timestamp, sources, image_path) VALUES (?, ?, ?, ?, ?, ?)",
+                    (new_sid, role, str(text or ""), ts, sources, img_path),
+                )
+            existing_titles_times.add((title, created_at))
+            imported += 1
+        conn.commit()
+    return {"ok": True, "imported": imported}
+
+
 def get_release_notes():
     import json
     rel_notes_path = os.path.join(APP_DIR, "assets", "release_notes.json")
@@ -1894,6 +2999,11 @@ def get_release_notes():
 def initialize():
     _ensure_models_dir()
     init_db()
+    if mirage_vision and hasattr(mirage_vision, "initialize_mirage"):
+        try:
+            mirage_vision.initialize_mirage()
+        except Exception:
+            pass
     global LLAMA_CLI_READY
     
     cli_path = get_llama_cli_path()

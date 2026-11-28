@@ -770,6 +770,18 @@ class TestPonytailBackendSimplifications(unittest.TestCase):
                 self.assertEqual(history[1]["role"], "assistant")
                 self.assertEqual(history[1]["sources"], sources_json)
 
+    def test_add_and_load_chat_message_with_image_path(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_file = os.path.join(tmp_dir, "test_image.db")
+            with patch.object(backend, "DB_PATH", db_file):
+                backend.DB_INITIALIZED = False
+                sess_id = backend.add_chat_message("user", "Look at this", "session-img", "", "/tmp/photo.jpg")
+                history = backend.load_chat_history(sess_id)
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]["role"], "user")
+                self.assertEqual(history[0]["text"], "Look at this")
+                self.assertEqual(history[0]["image_path"], "/tmp/photo.jpg")
+
     def test_run_inference_web_search_grounding_and_sources(self):
         events = []
         fake_stdout = io.StringIO("Response with grounded info.")
@@ -1117,6 +1129,148 @@ class TestPonytailBackendSimplifications(unittest.TestCase):
         self.assertTrue(backend.should_search_web("temperature in Paris"))
         self.assertTrue(backend.should_search_web("is it raining in Rome"))
         self.assertTrue(backend.should_search_web("what is the weather of London"))
+
+    def test_evaluate_math_expression_success(self):
+        res1 = backend.evaluate_math_expression("calculate 25 * 40")
+        self.assertIsNotNone(res1)
+        self.assertEqual(res1["title"], "Calculator Result")
+        self.assertIn("1000", res1["snippet"])
+        self.assertEqual(res1["url"], "local://calculator")
+
+        res2 = backend.evaluate_math_expression("what is 100 / 4 + 7")
+        self.assertIsNotNone(res2)
+        self.assertIn("32", res2["snippet"])
+
+        res3 = backend.evaluate_math_expression("2 ^ 10")
+        self.assertIsNotNone(res3)
+        self.assertIn("1024", res3["snippet"])
+
+        res4 = backend.evaluate_math_expression("5 x 8")
+        self.assertIsNotNone(res4)
+        self.assertIn("40", res4["snippet"])
+
+    def test_evaluate_math_expression_invalid_or_unsafe(self):
+        self.assertIsNone(backend.evaluate_math_expression("what is the weather"))
+        self.assertIsNone(backend.evaluate_math_expression("explain python"))
+        self.assertIsNone(backend.evaluate_math_expression("10 / 0"))
+        self.assertIsNone(backend.evaluate_math_expression("2 ** 99999"))
+        self.assertIsNone(backend.evaluate_math_expression(""))
+        self.assertIsNone(backend.evaluate_math_expression(None))
+
+    def test_evaluate_datetime_query(self):
+        res_time = backend.evaluate_datetime_query("what time is it")
+        self.assertIsNotNone(res_time)
+        self.assertEqual(res_time["title"], "Current Local Time")
+        self.assertEqual(res_time["url"], "local://time")
+
+        res_date = backend.evaluate_datetime_query("what is today's date")
+        self.assertIsNotNone(res_date)
+        self.assertEqual(res_date["title"], "Current Local Date and Time")
+        self.assertEqual(res_date["url"], "local://datetime")
+
+        res_year = backend.evaluate_datetime_query("current year")
+        self.assertIsNotNone(res_year)
+        self.assertEqual(res_year["title"], "Current Year")
+        self.assertEqual(res_year["url"], "local://date")
+
+        self.assertIsNone(backend.evaluate_datetime_query("who is Obama"))
+        self.assertIsNone(backend.evaluate_datetime_query(""))
+
+    def test_extract_knowledge_topic(self):
+        self.assertIsNotNone(backend.extract_knowledge_topic("who is the CEO of Apple"))
+        self.assertIsNotNone(backend.extract_knowledge_topic("what is quantum computing"))
+        self.assertIsNotNone(backend.extract_knowledge_topic("who was Alan Turing"))
+        self.assertIsNotNone(backend.extract_knowledge_topic("capital of France"))
+        self.assertIsNotNone(backend.extract_knowledge_topic("tell me about Ubuntu"))
+        self.assertEqual(backend.extract_knowledge_topic("wiki: Linux"), "Linux")
+
+        self.assertIsNone(backend.extract_knowledge_topic("ubuntu touch"))
+        self.assertIsNone(backend.extract_knowledge_topic("AAPL stock price"))
+        self.assertIsNone(backend.extract_knowledge_topic("weather in Paris"))
+        self.assertIsNone(backend.extract_knowledge_topic("what is 25 * 40"))
+        self.assertIsNone(backend.extract_knowledge_topic("what time is it"))
+
+    def test_fetch_wikipedia_success(self):
+        search_json = json.dumps({
+            "query": {
+                "search": [{
+                    "title": "Alan Turing",
+                    "snippet": "Alan Mathison Turing was an English mathematician..."
+                }]
+            }
+        }).encode("utf-8")
+        summary_json = json.dumps({
+            "extract": "Alan Mathison Turing was an English mathematician and computer scientist."
+        }).encode("utf-8")
+
+        mock_search_resp = MagicMock()
+        mock_search_resp.read.return_value = search_json
+        mock_search_resp.__enter__.return_value = mock_search_resp
+        mock_search_resp.__exit__.return_value = None
+
+        mock_summary_resp = MagicMock()
+        mock_summary_resp.read.return_value = summary_json
+        mock_summary_resp.__enter__.return_value = mock_summary_resp
+        mock_summary_resp.__exit__.return_value = None
+
+        with patch.object(backend, "_urlopen", side_effect=[mock_search_resp, mock_summary_resp]):
+            card = backend.fetch_wikipedia("Alan Turing")
+
+        self.assertIsNotNone(card)
+        self.assertEqual(card["title"], "Wikipedia: Alan Turing")
+        self.assertIn("Turing was an English mathematician", card["snippet"])
+        self.assertEqual(card["url"], "https://en.wikipedia.org/wiki/Alan_Turing")
+
+    def test_fetch_wikipedia_failure(self):
+        with patch.object(backend, "_urlopen", side_effect=Exception("network timeout")):
+            card = backend.fetch_wikipedia("Nonexistent Topic")
+        self.assertIsNone(card)
+
+    def test_retrieval_pipeline_calculator_resolves_offline(self):
+        with patch.object(backend, "_urlopen") as mock_url:
+            results = backend.search_web("calculate 12 * 8", num_results=1)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["title"], "Calculator Result")
+        self.assertIn("96", results[0]["snippet"])
+        mock_url.assert_not_called()
+
+    def test_retrieval_pipeline_datetime_resolves_offline(self):
+        with patch.object(backend, "_urlopen") as mock_url:
+            results = backend.search_web("what time is it", num_results=1)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["title"], "Current Local Time")
+        mock_url.assert_not_called()
+
+    def test_retrieval_pipeline_custom_provider_registration(self):
+        class MockCustomProvider(backend.GroundingProvider):
+            name = "custom_tool"
+            def can_handle(self, query):
+                return "device battery" in query
+            def resolve(self, query, timeout=backend.WEB_SEARCH_TIMEOUT):
+                return [{"title": "Battery Status", "snippet": "Battery is at 85%", "url": "local://battery"}]
+
+        custom_pipeline = backend.RetrievalPipeline(providers=[
+            MockCustomProvider(),
+            backend.DuckDuckGoLiteProvider()
+        ])
+        results = backend.search_web("check device battery", num_results=1, pipeline=custom_pipeline)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["title"], "Battery Status")
+        self.assertEqual(results[0]["url"], "local://battery")
+
+    def test_should_search_web_includes_math_and_time_triggers(self):
+        self.assertTrue(backend.should_search_web("calculate 50 * 2"))
+        self.assertTrue(backend.should_search_web("what is 100 + 45"))
+        self.assertTrue(backend.should_search_web("what time is it"))
+        self.assertTrue(backend.should_search_web("what is today's date"))
+
+    def test_emit_token_filters_session_artifacts(self):
+        tokens = []
+        backend._emit_token(tokens.append, "Normal token ")
+        backend._emit_token(tokens.append, "llama_completion: 42 tokens")
+        backend._emit_token(tokens.append, "saving final output to session file /tmp/session")
+        backend._emit_token(tokens.append, "Final thought")
+        self.assertEqual(tokens, ["Normal token ", "Final thought"])
 
 
 if __name__ == "__main__":
