@@ -143,9 +143,22 @@ Page {
 
     function deleteModel(index) {
         var item = modelsList.get(index)
+        if (!item) return
+        var modelName = item.name || item.filename
         python.call("backend.delete_model", [item.filename], function(result) {
             downloadPage.refreshDownloadedModels()
             root.refreshModels()
+            if (result) {
+                root.showNotification(
+                    i18n.tr("Model Deleted"),
+                    i18n.tr("Removed %1 from device storage.").arg(modelName)
+                )
+                if (downloadPage.activeFilter === "downloaded") {
+                    downloadPage.populateModelsFromCatalog()
+                }
+            } else {
+                root.showError(i18n.tr("Failed to delete %1.").arg(modelName))
+            }
         })
     }
 
@@ -652,6 +665,7 @@ Page {
             Layout.rightMargin: units.gu(1.5)
             Layout.preferredHeight: units.gu(4.2)
             contentWidth: filterChipsRow.implicitWidth
+            flickableDirection: Flickable.HorizontalFlick
             clip: true
 
             Row {
@@ -746,8 +760,8 @@ Page {
 
             delegate: ListItem {
                 id: modelListItem
-                width: modelsListView.width
-                height: cardLayout.implicitHeight + units.gu(4.0)
+                width: parent ? parent.width : modelsListView.width
+                implicitHeight: cardLayout.implicitHeight + units.gu(4.0)
                 highlightColor: "transparent"
                 divider.visible: index < modelsList.count - 1
 
