@@ -28,6 +28,7 @@ Page {
                settingsPage.currentSection === "vision" ? i18n.tr("Visual Perception") :
                settingsPage.currentSection === "generation" ? i18n.tr("Generation Settings") :
                settingsPage.currentSection === "performance" ? i18n.tr("Performance Settings") :
+               settingsPage.currentSection === "battery" ? i18n.tr("Battery & Memory") :
                settingsPage.currentSection === "theme" ? i18n.tr("Theme") :
                settingsPage.currentSection === "websearch" ? i18n.tr("Web Search") : i18n.tr("Storage & History")
 
@@ -82,10 +83,24 @@ Page {
     property int ctxSize: 2048
     property string flashAttn: "auto"
     property string kvCache: "f16"
+    property bool batterySaver: false
+    property int autoUnloadMinutes: 10
     property bool webSearchEnabled: false
     property string webSearchMode: "auto"
     property string freeStorage: i18n.tr("Checking storage...")
+    property string backupStatusText: ""
     property var availableModels: root.availableModels
+
+    onBatterySaverChanged: {
+        if (root.batterySaver !== batterySaver) {
+            root.batterySaver = batterySaver
+        }
+    }
+    onAutoUnloadMinutesChanged: {
+        if (root.autoUnloadMinutes !== autoUnloadMinutes) {
+            root.autoUnloadMinutes = autoUnloadMinutes
+        }
+    }
 
     signal clearChat()
 
@@ -221,12 +236,44 @@ Page {
                 expandToContent: true
                 visible: settingsPage.currentSection === ""
 
+                function sectionSubtitle(section) {
+                    if (section === "model") {
+                        return settingsPage.selectedModel ? settingsPage.selectedModel : i18n.tr("None selected")
+                    } else if (section === "engine") {
+                        return settingsPage.engineStatus === "ready" ? i18n.tr("Ready") :
+                               (settingsPage.engineStatus === "downloading" ? i18n.tr("Downloading...") : i18n.tr("Not installed"))
+                    } else if (section === "vision") {
+                        return settingsPage.mirageVisionEnabled ?
+                               (settingsPage.mirageStatus === "ready" ? i18n.tr("Enabled (Ready)") : i18n.tr("Enabled")) :
+                               i18n.tr("Off")
+                    } else if (section === "generation") {
+                        return i18n.tr("Temp %1 · Max %2 tokens").arg(settingsPage.temperature.toFixed(2)).arg(settingsPage.maxTokens)
+                    } else if (section === "performance") {
+                        return i18n.tr("%1 threads · %2 ctx · %3").arg(settingsPage.threads).arg(settingsPage.ctxSize).arg(settingsPage.kvCache)
+                    } else if (section === "battery") {
+                        if (settingsPage.batterySaver) return i18n.tr("Battery Saver On")
+                        return settingsPage.autoUnloadMinutes > 0 ? i18n.tr("Auto-unload: %1 min").arg(settingsPage.autoUnloadMinutes) : i18n.tr("Auto-unload: Never")
+                    } else if (section === "theme") {
+                        return settingsPage.themeMode === "light" ? i18n.tr("Light") :
+                               (settingsPage.themeMode === "dark" ? i18n.tr("Dark") : i18n.tr("System"))
+                    } else if (section === "websearch") {
+                        return settingsPage.webSearchMode === "on" ? i18n.tr("Always On") :
+                               (settingsPage.webSearchMode === "off" ? i18n.tr("Off") : i18n.tr("Auto"))
+                    } else if (section === "storage") {
+                        return settingsPage.freeStorage
+                    } else if (section === "releasenotes") {
+                        return root.currentVersion ? ("v" + root.currentVersion) : ""
+                    }
+                    return ""
+                }
+
                 model: ListModel {
                     ListElement { title: "Active Model"; icon: "message"; section: "model" }
-                    ListElement { title: "Inference Engine"; icon: "info"; section: "engine" }
+                    ListElement { title: "Inference Engine"; icon: "package-x-generic-symbolic"; section: "engine" }
                     ListElement { title: "Visual Perception"; icon: "stock_image"; section: "vision" }
                     ListElement { title: "Generation Settings"; icon: "settings"; section: "generation" }
                     ListElement { title: "Performance Settings"; icon: "reload"; section: "performance" }
+                    ListElement { title: "Battery & Memory"; icon: "battery-good-symbolic"; section: "battery" }
                     ListElement { title: "Theme"; icon: "preferences-desktop-display-symbolic"; section: "theme" }
                     ListElement { title: "Web Search"; icon: "stock_website"; section: "websearch" }
                     ListElement { title: "Storage & History"; icon: "delete"; section: "storage" }
@@ -236,7 +283,7 @@ Page {
 
                 delegate: Item {
                     width: listMenuContainer.width
-                    height: units.gu(7.5)
+                    height: units.gu(8.0)
 
                     Rectangle {
                         anchors.fill: parent
@@ -258,13 +305,27 @@ Page {
                             Layout.alignment: Qt.AlignVCenter
                         }
 
-                        Label {
-                            text: i18n.tr(model.title)
-                            color: root.primaryTextColor
-                            font.bold: true
-                            fontSize: "medium"
+                        ColumnLayout {
                             Layout.fillWidth: true
                             Layout.alignment: Qt.AlignVCenter
+                            spacing: units.gu(0.2)
+
+                            Label {
+                                text: i18n.tr(model.title)
+                                color: root.primaryTextColor
+                                font.bold: true
+                                fontSize: "medium"
+                                Layout.fillWidth: true
+                            }
+
+                            Label {
+                                text: listMenuContainer.sectionSubtitle(model.section)
+                                color: root.secondaryTextColor
+                                fontSize: "x-small"
+                                elide: Text.ElideRight
+                                visible: text !== ""
+                                Layout.fillWidth: true
+                            }
                         }
 
                         Icon {
@@ -866,6 +927,93 @@ Page {
                 }
             }
 
+            // Card 2c: Battery & Memory Settings
+            Rectangle {
+                width: parent.width
+                height: batterySettingsColumn.implicitHeight + units.gu(3)
+                visible: settingsPage.currentSection === "battery"
+                color: root.cardColor
+                border.color: root.cardBorderColor
+                border.width: 1
+                radius: units.gu(1.5)
+
+                Column {
+                    id: batterySettingsColumn
+                    anchors.fill: parent
+                    anchors.margins: units.gu(1.5)
+                    spacing: units.gu(1.5)
+
+                    Label {
+                        text: i18n.tr("Battery & Memory")
+                        font.bold: true
+                        color: root.primaryTextColor
+                    }
+
+                    RowLayout {
+                        width: parent.width
+                        spacing: units.gu(1)
+
+                        Column {
+                            Layout.fillWidth: true
+                            Label {
+                                text: i18n.tr("Battery Saver Mode")
+                                color: root.bodyTextColor
+                                fontSize: "small"
+                            }
+                            Label {
+                                text: i18n.tr("Caps threads (2), context (1024), and reply length (256) to reduce heat and battery drain.")
+                                color: root.tertiaryTextColor
+                                fontSize: "x-small"
+                                wrapMode: Text.Wrap
+                                width: parent.width
+                            }
+                        }
+
+                        Switch {
+                            id: batterySaverSwitch
+                            checked: settingsPage.batterySaver
+                            onCheckedChanged: {
+                                settingsPage.batterySaver = checked
+                            }
+                        }
+                    }
+
+                    Label {
+                        text: i18n.tr("Auto-Unload Idle Model")
+                        color: root.bodyTextColor
+                        fontSize: "small"
+                    }
+
+                    StyledComboBox {
+                        id: autoUnloadSelector
+                        width: parent.width
+                        model: [
+                            i18n.tr("Never"),
+                            i18n.tr("2 minutes"),
+                            i18n.tr("5 minutes"),
+                            i18n.tr("10 minutes"),
+                            i18n.tr("30 minutes")
+                        ]
+                        property var values: [0, 2, 5, 10, 30]
+                        currentIndex: {
+                            var idx = values.indexOf(settingsPage.autoUnloadMinutes)
+                            return idx >= 0 ? idx : 3
+                        }
+                        onActivated: {
+                            settingsPage.autoUnloadMinutes = values[currentIndex]
+                        }
+                    }
+
+                    Button {
+                        width: parent.width
+                        text: i18n.tr("Unload Model from RAM")
+                        onClicked: {
+                            python.call("backend.unload_model", [], function() {})
+                        }
+                    }
+                }
+            }
+
             // Card: Theme Settings
             Rectangle {
                 width: parent.width
@@ -997,6 +1145,62 @@ Page {
                         text: settingsPage.freeStorage
                         color: root.bodyTextColor
                         fontSize: "small"
+                    }
+
+                    Button {
+                        width: parent.width
+                        text: i18n.tr("Export All Chats (JSON Backup)")
+                        color: root.themeColor
+                        onClicked: {
+                            python.call("backend.export_all_sessions", [], function(res) {
+                                if (res && res.ok) {
+                                    settingsPage.backupStatusText = i18n.tr("Saved %1 chats to %2").arg(res.count).arg(res.path)
+                                } else {
+                                    settingsPage.backupStatusText = (res && res.error) ? res.error : i18n.tr("Export failed")
+                                }
+                            })
+                        }
+                    }
+
+                    Button {
+                        width: parent.width
+                        text: i18n.tr("Import Chats (JSON)")
+                        onClicked: {
+                            backupImportLoader.source = root.isDesktop ? "../components/DesktopFilePicker.qml" : "../components/LomiriFilePicker.qml"
+                            if (backupImportLoader.item) {
+                                backupImportLoader.item.open()
+                            }
+                        }
+                    }
+
+                    Label {
+                        visible: settingsPage.backupStatusText !== ""
+                        text: settingsPage.backupStatusText
+                        color: root.secondaryTextColor
+                        fontSize: "x-small"
+                        wrapMode: Text.Wrap
+                        width: parent.width
+                    }
+
+                    Loader {
+                        id: backupImportLoader
+                        onLoaded: {
+                            if (item) {
+                                if (item.hasOwnProperty("title")) item.title = i18n.tr("Select Chat Backup JSON")
+                                if (item.hasOwnProperty("nameFilters")) item.nameFilters = ["JSON files (*.json)", "All files (*)"]
+                                item.fileSelected.connect(function(fileUrl) {
+                                    python.call("backend.import_sessions_json", [fileUrl], function(res) {
+                                        if (res && res.ok) {
+                                            settingsPage.backupStatusText = i18n.tr("Imported %1 conversation(s).").arg(res.imported)
+                                            root.refreshSessions()
+                                        } else {
+                                            settingsPage.backupStatusText = (res && res.error) ? res.error : i18n.tr("Import failed")
+                                        }
+                                    })
+                                })
+                                item.open()
+                            }
+                        }
                     }
                 }
             }
