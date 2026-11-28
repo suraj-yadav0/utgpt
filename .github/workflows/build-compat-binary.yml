@@ -7,7 +7,7 @@ on:
 jobs:
   build:
     name: Build UTGPT Click Package & Compatible Binary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
 
@@ -55,6 +55,7 @@ jobs:
           cd llama.cpp/build
           cmake --build . --config Release --target llama-cli -j$(nproc)
           cmake --build . --config Release --target llama-completion -j$(nproc)
+          cmake --build . --config Release --target llama-server -j$(nproc)
 
       - name: Package Binaries
         run: |
@@ -62,6 +63,7 @@ jobs:
           mkdir -p dist
           cp bin/llama-cli dist/
           cp bin/llama-completion dist/
+          cp bin/llama-server dist/
           cp -d src/libllama.so* dist/ || true
           cp -d ggml/src/libggml.so* dist/ || true
           cp -d ggml/src/libggml-base.so* dist/ || true
